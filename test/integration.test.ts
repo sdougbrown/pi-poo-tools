@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -1117,5 +1117,150 @@ describe("pi-poo-tools stale ctx shutdown safety", () => {
 			assert.equal(harness.statuses.get("poo"), undefined);
 			await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, freshCtx);
 		});
+	});
+});
+
+describe("settings.json integration", () => {
+	it("loads pooTools from settings.json to suppress poo-hint and enforce maxFeeds", async () => {
+		const agentDir = makeTempDir();
+		const cwd = makeTempDir();
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({
+				pooTools: {
+					showHints: false,
+					maxFeeds: 12,
+					autoBgMs: 0,
+				},
+			}),
+			"utf8",
+		);
+
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const prevHint = process.env.PI_POO_HINT;
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		delete process.env.PI_POO_HINT;
+		try {
+			const harness = createMockHarness(cwd);
+			const fake = createFakeProcessPort();
+			const runtime = createPooRuntime(harness.pi, {
+				processPort: fake.port,
+				spillDir: cwd,
+				feedEntries: [],
+			});
+
+			await harness.emit("session_start", { type: "session_start", reason: "startup" });
+			assert.equal(runtime.config.showHints, false);
+			assert.equal(runtime.config.maxFeeds, 12);
+
+			// Foreground bash runs without rendering the poo-hint widget.
+			const bashPromise = harness.callTool("bash", { command: "quiet-task" });
+			await new Promise((r) => setImmediate(r));
+			assert.equal(runtime.activeForegroundCount(), 1);
+			assert.equal(harness.widgets.get("poo-hint"), undefined);
+			fake.spawned[0]!.emitExit(0, null);
+			const bashRes = await bashPromise;
+			assert.equal(bashRes.isError, false);
+
+			// Subscribe up to the configured maxFeeds cap of 12; the 13th is rejected.
+			for (let i = 1; i <= 12; i++) {
+				const sub = await harness.callTool("feeds", { action: "subscribe", command: `feed-${i}` });
+				assert.equal(sub.isError, false, `expected feed #${i} to succeed: ${sub.text}`);
+			}
+			const overflow = await harness.callTool("feeds", { action: "subscribe", command: "feed-13" });
+			assert.equal(overflow.isError, true);
+			assert.match(overflow.text, /cap reached \(12\)/);
+
+			await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+		} finally {
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			if (prevHint === undefined) delete process.env.PI_POO_HINT;
+			else process.env.PI_POO_HINT = prevHint;
+		}
+	});
+
+	it("applies project .pi/settings.json overrides on session_start and updates maxFeeds live", async () => {
+		const agentDir = makeTempDir();
+		const cwd = makeTempDir();
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({ pooTools: { showHints: true, maxFeeds: 10, autoBgMs: 0 } }),
+			"utf8",
+		);
+		writeFileSync(
+			join(cwd, ".pi", "settings.json"),
+			JSON.stringify({ pooTools: { showHints: false, maxFeeds: 2 } }),
+			"utf8",
+		);
+
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const prevHint = process.env.PI_POO_HINT;
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		delete process.env.PI_POO_HINT;
+		try {
+			const harness = createMockHarness(cwd);
+			const fake = createFakeProcessPort();
+			const runtime = createPooRuntime(harness.pi, {
+				processPort: fake.port,
+				spillDir: cwd,
+				feedEntries: [],
+			});
+
+			await harness.emit("session_start", { type: "session_start", reason: "startup" });
+			assert.equal(runtime.config.showHints, false);
+			assert.equal(runtime.config.maxFeeds, 2);
+
+			assert.equal((await harness.callTool("feeds", { action: "subscribe", command: "f1" })).isError, false);
+			assert.equal((await harness.callTool("feeds", { action: "subscribe", command: "f2" })).isError, false);
+			const third = await harness.callTool("feeds", { action: "subscribe", command: "f3" });
+			assert.equal(third.isError, true);
+			assert.match(third.text, /cap reached \(2\)/);
+
+			await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+		} finally {
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			if (prevHint === undefined) delete process.env.PI_POO_HINT;
+			else process.env.PI_POO_HINT = prevHint;
+		}
+	});
+
+	it("prefers pi.getSettings().pooTools when available", async () => {
+		const cwd = makeTempDir();
+		const harness = createMockHarness(cwd);
+		let loadCalls = 0;
+		(harness.pi as unknown as { getSettings: () => unknown }).getSettings = () => {
+			loadCalls++;
+			return { pooTools: { showHints: false, maxFeeds: 1, autoBgMs: 0 } };
+		};
+		const fake = createFakeProcessPort();
+		const runtime = createPooRuntime(harness.pi, {
+			processPort: fake.port,
+			spillDir: cwd,
+			feedEntries: [],
+		});
+		// Must not call pi.getSettings() during extension loading.
+		assert.equal(loadCalls, 0);
+
+		const prevHint = process.env.PI_POO_HINT;
+		delete process.env.PI_POO_HINT;
+		try {
+			await harness.emit("session_start", { type: "session_start", reason: "startup" });
+			assert.equal(loadCalls, 1);
+			assert.equal(runtime.config.showHints, false);
+			assert.equal(runtime.config.maxFeeds, 1);
+
+			assert.equal((await harness.callTool("feeds", { action: "subscribe", command: "f1" })).isError, false);
+			const second = await harness.callTool("feeds", { action: "subscribe", command: "f2" });
+			assert.equal(second.isError, true);
+			assert.match(second.text, /cap reached \(1\)/);
+
+			await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+		} finally {
+			if (prevHint === undefined) delete process.env.PI_POO_HINT;
+			else process.env.PI_POO_HINT = prevHint;
+		}
 	});
 });

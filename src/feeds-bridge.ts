@@ -52,6 +52,8 @@ export interface FeedsBridgeStartOptions {
 	entries?: FeedEntry[];
 	/** Explicit manifest files/directories overriding discovery. */
 	manifestPaths?: string[];
+	/** Optionally update the shared active feed instance cap before starting. */
+	maxFeeds?: number;
 }
 
 export interface SubscribeFeedParams {
@@ -190,7 +192,7 @@ export class FeedsBridge implements FeedProvider {
 	private readonly logger?: RunnerLogger;
 	private readonly nextSeq: () => number;
 	private readonly now: () => number;
-	private readonly maxFeeds: number;
+	private maxFeeds: number;
 	private readonly setTimer?: (fn: () => void, delayMs: number) => TimerHandleLike;
 	private readonly clearTimer?: (handle: TimerHandleLike) => void;
 
@@ -223,6 +225,12 @@ export class FeedsBridge implements FeedProvider {
 	}
 
 	async start(options: FeedsBridgeStartOptions = {}): Promise<void> {
+		if (options.maxFeeds !== undefined) {
+			if (!Number.isInteger(options.maxFeeds) || options.maxFeeds < 1) {
+				throw new RangeError(`maxFeeds must be a positive integer, got ${String(options.maxFeeds)}`);
+			}
+			this.maxFeeds = options.maxFeeds;
+		}
 		await this.stop();
 		this.defaultCwd = options.cwd ?? process.cwd();
 		this.defaultEnv = options.env;

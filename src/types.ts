@@ -37,8 +37,15 @@ export interface PooToolsConfig {
 	maxUnattendedWakes: number;
 	/** Default idle delivery behavior for jobs/events. */
 	onIdle: OnIdleMode;
-	/** Show editor hints (false when PI_POO_HINT=0). */
+	/** Show editor hints (configurable via pooTools.showHints or PI_POO_HINT). */
 	showHints: boolean;
+}
+
+/** Optional settings block stored under `"pooTools"` in Pi `settings.json`. */
+export type PooToolsSettings = Partial<PooToolsConfig>;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function parseNonNegativeInt(raw: string | undefined, fallback: number): number {
@@ -55,22 +62,78 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
 	return parsed;
 }
 
-function parseOnIdle(raw: string | undefined, fallback: OnIdleMode): OnIdleMode {
+function parseEnvHint(raw: string | undefined, fallback: boolean): boolean {
+	if (raw === undefined) return fallback;
+	const normalized = raw.trim().toLowerCase();
+	if (normalized === "") return fallback;
+	if (normalized === "0" || normalized === "false") return false;
+	if (normalized === "1" || normalized === "true") return true;
+	return fallback;
+}
+
+function parseOnIdle(raw: unknown, fallback: OnIdleMode): OnIdleMode {
 	if (raw === "wake" || raw === "hold") return raw;
 	return fallback;
 }
 
-export function loadConfig(env: Readonly<Record<string, string | undefined>> = process.env): PooToolsConfig {
+function isNonNegativeInt(value: unknown): value is number {
+	return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isPositiveInt(value: unknown): value is number {
+	return typeof value === "number" && Number.isInteger(value) && value >= 1;
+}
+
+export function defaultConfig(): PooToolsConfig {
 	return {
-		autoBgMs: parseNonNegativeInt(env.PI_POO_AUTO_BG_MS, DEFAULT_AUTO_BG_MS),
-		jobTimeoutMs: parseNonNegativeInt(env.PI_POO_JOB_TIMEOUT_MS, DEFAULT_JOB_TIMEOUT_MS),
-		maxJobTimeoutMs: parseNonNegativeInt(env.PI_POO_MAX_JOB_TIMEOUT_MS, DEFAULT_MAX_JOB_TIMEOUT_MS),
-		maxRunning: parseNonNegativeInt(env.PI_POO_MAX_RUNNING, DEFAULT_MAX_RUNNING),
-		maxFeeds: parsePositiveInt(env.PI_POO_MAX_FEEDS, MAX_FEED_INSTANCES),
-		sleepThresholdS: parseNonNegativeInt(env.PI_POO_SLEEP_THRESHOLD_S, DEFAULT_SLEEP_THRESHOLD_S),
-		maxUnattendedWakes: parseNonNegativeInt(env.PI_POO_MAX_UNATTENDED_WAKES, DEFAULT_MAX_UNATTENDED_WAKES),
-		onIdle: parseOnIdle(env.PI_POO_ON_IDLE, DEFAULT_ON_IDLE),
-		showHints: env.PI_POO_HINT !== "0",
+		autoBgMs: DEFAULT_AUTO_BG_MS,
+		jobTimeoutMs: DEFAULT_JOB_TIMEOUT_MS,
+		maxJobTimeoutMs: DEFAULT_MAX_JOB_TIMEOUT_MS,
+		maxRunning: DEFAULT_MAX_RUNNING,
+		maxFeeds: MAX_FEED_INSTANCES,
+		sleepThresholdS: DEFAULT_SLEEP_THRESHOLD_S,
+		maxUnattendedWakes: DEFAULT_MAX_UNATTENDED_WAKES,
+		onIdle: DEFAULT_ON_IDLE,
+		showHints: true,
+	};
+}
+
+/** Extract only valid `pooTools` fields from an untrusted JSON value. */
+export function parsePooToolsSettings(raw: unknown): PooToolsSettings {
+	if (!isPlainObject(raw)) return {};
+	const parsed: PooToolsSettings = {};
+	if (isNonNegativeInt(raw.autoBgMs)) parsed.autoBgMs = raw.autoBgMs;
+	if (isNonNegativeInt(raw.jobTimeoutMs)) parsed.jobTimeoutMs = raw.jobTimeoutMs;
+	if (isNonNegativeInt(raw.maxJobTimeoutMs)) parsed.maxJobTimeoutMs = raw.maxJobTimeoutMs;
+	if (isPositiveInt(raw.maxRunning)) parsed.maxRunning = raw.maxRunning;
+	if (isPositiveInt(raw.maxFeeds)) parsed.maxFeeds = raw.maxFeeds;
+	if (isNonNegativeInt(raw.sleepThresholdS)) parsed.sleepThresholdS = raw.sleepThresholdS;
+	if (isNonNegativeInt(raw.maxUnattendedWakes)) parsed.maxUnattendedWakes = raw.maxUnattendedWakes;
+	if (raw.onIdle === "wake" || raw.onIdle === "hold") parsed.onIdle = raw.onIdle;
+	if (typeof raw.showHints === "boolean") parsed.showHints = raw.showHints;
+	return parsed;
+}
+
+/**
+ * Resolve config from defaults, an optional `settings` object (e.g. `pooTools` from
+ * Pi `settings.json`), and `env` overrides. Precedence: `env` > `settings` > defaults.
+ * Pure: never reads from disk.
+ */
+export function loadConfig(
+	env: Readonly<Record<string, string | undefined>> = process.env,
+	settings?: unknown,
+): PooToolsConfig {
+	const base = { ...defaultConfig(), ...parsePooToolsSettings(settings) };
+	return {
+		autoBgMs: parseNonNegativeInt(env.PI_POO_AUTO_BG_MS, base.autoBgMs),
+		jobTimeoutMs: parseNonNegativeInt(env.PI_POO_JOB_TIMEOUT_MS, base.jobTimeoutMs),
+		maxJobTimeoutMs: parseNonNegativeInt(env.PI_POO_MAX_JOB_TIMEOUT_MS, base.maxJobTimeoutMs),
+		maxRunning: parsePositiveInt(env.PI_POO_MAX_RUNNING, base.maxRunning),
+		maxFeeds: parsePositiveInt(env.PI_POO_MAX_FEEDS, base.maxFeeds),
+		sleepThresholdS: parseNonNegativeInt(env.PI_POO_SLEEP_THRESHOLD_S, base.sleepThresholdS),
+		maxUnattendedWakes: parseNonNegativeInt(env.PI_POO_MAX_UNATTENDED_WAKES, base.maxUnattendedWakes),
+		onIdle: parseOnIdle(env.PI_POO_ON_IDLE, base.onIdle),
+		showHints: parseEnvHint(env.PI_POO_HINT, base.showHints),
 	};
 }
 

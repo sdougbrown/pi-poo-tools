@@ -27,9 +27,9 @@ import { JobManager } from "./job-manager.ts";
 import { buildScriptCommand, ScriptStore } from "./scripts-store.ts";
 import { checkSleepOrNoop, classifyBashLaunch } from "./shell-guard.ts";
 import type { TimerHandleLike } from "./timer-feed.ts";
+import { readPiPooToolsSettings, resolveConfig } from "./settings.ts";
 import {
 	createNodeProcessPort,
-	loadConfig,
 	type JobKind,
 	type PooToolsConfig,
 	type ProcessPort,
@@ -111,7 +111,8 @@ function isScriptRecordArray(value: unknown): value is ScriptRecord[] {
  * Exported separately from the default entry point so tests can inject a mock API and fake `ProcessPort`.
  */
 export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): PooRuntime {
-	const config = deps?.config ?? loadConfig();
+	const explicitConfig = deps?.config !== undefined;
+	const config: PooToolsConfig = deps?.config ?? resolveConfig({ env: process.env });
 	const port = deps?.processPort ?? createNodeProcessPort();
 	const now = deps?.now ?? (() => port.now());
 	const spillDir = deps?.spillDir ?? join(tmpdir(), "pi-poo-tools", `pid-${process.pid}`);
@@ -961,6 +962,13 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		shuttingDown = false;
 		isSettling = false;
 		lastCtx = ctx;
+		if (!explicitConfig) {
+			const piSettings = readPiPooToolsSettings(pi);
+			const nextConfig = piSettings.found
+				? resolveConfig({ env: process.env, settings: piSettings.settings })
+				: resolveConfig({ env: process.env, cwd: ctx.cwd });
+			Object.assign(config, nextConfig);
+		}
 		if (event.reason !== "reload") {
 			let restored: ScriptRecord[] = [];
 			const branch = ctx.sessionManager.getBranch();
@@ -979,6 +987,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 				cwd: ctx.cwd,
 				entries: deps?.feedEntries,
 				manifestPaths: deps?.manifestPaths,
+				maxFeeds: deps?.maxFeeds ?? config.maxFeeds,
 			});
 		} catch (err) {
 			safeNotify(ctx, `agent-feeds failed to start: ${err instanceof Error ? err.message : String(err)}`, "warning");

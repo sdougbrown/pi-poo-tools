@@ -40,17 +40,37 @@ There is no `feeds_check` tool — `on_idle: "hold"` feeds coalesce automaticall
 
 ## Configuration
 
-| Env var | Default | Description |
-|---|---|---|
-| `PI_POO_AUTO_BG_MS` | `120000` | Auto-promote foreground `bash` after ms (`0` disables) |
-| `PI_POO_JOB_TIMEOUT_MS` | `1800000` | Default bounded job timeout in ms (`30m`) |
-| `PI_POO_MAX_JOB_TIMEOUT_MS` | `14400000` | Max requested timeout in ms (`4h`) |
-| `PI_POO_MAX_RUNNING` | `64` | Maximum concurrent running jobs |
-| `PI_POO_MAX_FEEDS` | `32` | Maximum concurrent active subscribed feeds (configured, timer, and ad-hoc) |
-| `PI_POO_SLEEP_THRESHOLD_S` | `15` | Leading `sleep` block threshold in seconds (`0` disables) |
-| `PI_POO_MAX_UNATTENDED_WAKES` | `0` | Cap on consecutive idle wakes (`0` = unlimited) |
-| `PI_POO_ON_IDLE` | `wake` | Default idle delivery mode (`wake` \| `hold`) |
-| `PI_POO_HINT` | *(enabled)* | Set to `0` to hide the `ctrl+shift+b` / `/bg` hint widget |
+Configure under `"pooTools"` in Pi's `settings.json` (user `~/.pi/agent/settings.json`, or `PI_CODING_AGENT_DIR/settings.json`, and project `<cwd>/.pi/settings.json`):
+
+```json
+{
+  "pooTools": {
+    "autoBgMs": 120000,
+    "jobTimeoutMs": 1800000,
+    "maxJobTimeoutMs": 14400000,
+    "maxRunning": 64,
+    "maxFeeds": 32,
+    "sleepThresholdS": 15,
+    "maxUnattendedWakes": 0,
+    "onIdle": "wake",
+    "showHints": true
+  }
+}
+```
+
+Precedence: `PI_POO_*` env vars > project `<cwd>/.pi/settings.json` > user `~/.pi/agent/settings.json` > defaults. Missing or malformed files and invalid fields are ignored and fall back to the next lower layer. When `pi.getSettings()` is available (Pi 1.4+), `@dougbots/pi-poo-tools` reads Pi's merged `settings.pooTools` on `session_start`, matching `@dougbots/pi-rm-guard`.
+
+| Setting (`pooTools.*`) | Env var | Default | Description |
+|---|---|---|---|
+| `autoBgMs` | `PI_POO_AUTO_BG_MS` | `120000` | Auto-promote foreground `bash` after ms (`0` disables) |
+| `jobTimeoutMs` | `PI_POO_JOB_TIMEOUT_MS` | `1800000` | Default bounded job timeout in ms (`30m`) |
+| `maxJobTimeoutMs` | `PI_POO_MAX_JOB_TIMEOUT_MS` | `14400000` | Max requested timeout in ms (`4h`) |
+| `maxRunning` | `PI_POO_MAX_RUNNING` | `64` | Maximum concurrent running jobs (integer ≥ `1`) |
+| `maxFeeds` | `PI_POO_MAX_FEEDS` | `32` | Maximum concurrent active subscribed feeds (configured, timer, and ad-hoc; integer ≥ `1`) |
+| `sleepThresholdS` | `PI_POO_SLEEP_THRESHOLD_S` | `15` | Leading `sleep` block threshold in seconds (`0` disables) |
+| `maxUnattendedWakes` | `PI_POO_MAX_UNATTENDED_WAKES` | `0` | Cap on consecutive idle wakes (`0` = unlimited) |
+| `onIdle` | `PI_POO_ON_IDLE` | `wake` | Default idle delivery mode (`wake` \| `hold`) |
+| `showHints` | `PI_POO_HINT` | `true` | Show the `ctrl+shift+b` / `/bg` hint widget (`PI_POO_HINT=0`/`false` hides, `1`/`true` forces on, unset falls through to `settings.json`) |
 
 ## Footer / theme integration
 
