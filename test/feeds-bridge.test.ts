@@ -441,4 +441,92 @@ describe("FeedsBridge — validation, timers, ad-hoc feeds, and cap", () => {
 			await bridge.stop();
 		}
 	});
+
+	it("waits for onClose before finalizing ad-hoc feeds so exit-before-stdout-drain does not drop records or stderr", async () => {
+		const spawned: Array<{
+			stdout: PassThrough;
+			stderr: PassThrough;
+			emitExit: (code: number | null, signal?: NodeJS.Signals | null) => void;
+			emitClose: (code: number | null, signal?: NodeJS.Signals | null) => void;
+		}> = [];
+		const port: ProcessPort = {
+			spawn() {
+				const stdout = new PassThrough();
+				const stderr = new PassThrough();
+				let exitCb: ((code: number | null, signal: NodeJS.Signals | null) => void) | undefined;
+				let closeCb: ((code: number | null, signal: NodeJS.Signals | null) => void) | undefined;
+				spawned.push({
+					stdout,
+					stderr,
+					emitExit: (code, signal = null) => exitCb?.(code, signal),
+					emitClose: (code, signal = null) => closeCb?.(code, signal),
+				});
+				return {
+					pid: 20_000 + spawned.length,
+					stdout,
+					stderr,
+					stdin: null,
+					onExit(cb) {
+						exitCb = cb;
+					},
+					onClose(cb) {
+						closeCb = cb;
+					},
+					onError() {
+						// unused
+					},
+					kill() {
+						return true;
+					},
+				};
+			},
+			kill() {
+				// no-op
+			},
+			isAlive() {
+				return false;
+			},
+			now: () => Date.now(),
+		};
+
+		const items: FeedQueueItem[] = [];
+		const bridge = new FeedsBridge({
+			onFeedItem: (item) => {
+				items.push(item);
+				return true;
+			},
+			processPort: port,
+		});
+		await bridge.start({ entries: [] });
+		try {
+			// Clean exit where exit fires before stdout delivers the line.
+			const okSub = bridge.subscribe({ command: "fast-printf", once: true });
+			assert.equal(okSub.ok, true);
+			if (!okSub.ok) return;
+			const okProc = spawned[0]!;
+			okProc.emitExit(0);
+			assert.equal(bridge.inspect(okSub.id)?.status, "running");
+			okProc.stdout.write('{"text":"adhoc_ping","from":"smoke"}\n');
+			okProc.stdout.end();
+			okProc.emitClose(0);
+			await waitFor(() => bridge.inspect(okSub.id)?.status === "ended");
+			assert.equal(items.length, 1);
+			assert.equal(items[0]!.content, '<feed name="ad-hoc-1" from="smoke">adhoc_ping</feed>');
+
+			// Non-zero exit where exit fires before stderr finishes draining.
+			const errSub = bridge.subscribe({ command: "fast-fail" });
+			assert.equal(errSub.ok, true);
+			if (!errSub.ok) return;
+			const errProc = spawned[1]!;
+			errProc.emitExit(2);
+			assert.equal(bridge.inspect(errSub.id)?.status, "running");
+			errProc.stderr.write("boom details\n");
+			errProc.stderr.end();
+			errProc.emitClose(2);
+			await waitFor(() => bridge.inspect(errSub.id)?.status === "faulted");
+			assert.equal(bridge.inspect(errSub.id)?.lastError, "exited 2: boom details");
+		} finally {
+			await bridge.stop();
+		}
+	});
 });

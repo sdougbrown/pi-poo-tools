@@ -243,6 +243,15 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		timeoutMs: handle.timeoutMs,
 	});
 
+	const checkBashSleepGuard = (rawCommand: string): string | undefined => {
+		if (rawCommand.length === 0 || jobManager.runningBlockingCount() === 0 || config.sleepThresholdS <= 0) {
+			return undefined;
+		}
+		const check = checkSleepOrNoop(rawCommand, config.sleepThresholdS);
+		if (!check.blocked) return undefined;
+		return formatSleepBlockedReason(check.kind, check.detail, jobManager.runningBlockingIds());
+	};
+
 	// Register custom TUI renderer for job/feed event deliveries.
 	pi.registerMessageRenderer(EVENT_CUSTOM_TYPE, createEventMessageRenderer());
 
@@ -281,6 +290,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 			}
 
 			let commandToRun: string;
+			let guardSource: string;
 			let callIdentity: string;
 			if (hasSaved) {
 				const resolved = scriptStore.resolve(params.saved!);
@@ -295,10 +305,23 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 				}
 				const built = buildScriptCommand(resolved, params.args);
 				commandToRun = built.command;
+				guardSource = resolved.source;
 				callIdentity = `saved:${resolved.name}@r${resolved.revision}:${JSON.stringify(params.args ?? [])}`;
 			} else {
 				commandToRun = params.command!;
+				guardSource = commandToRun;
 				callIdentity = `cmd:${commandToRun}`;
+			}
+
+			// Enforce the sleep/no-op guard inside execute too so saved scripts and
+			// callers that bypass the tool_call hook cannot slip past it.
+			const sleepBlockedReason = checkBashSleepGuard(guardSource);
+			if (sleepBlockedReason !== undefined) {
+				return {
+					content: [{ type: "text", text: sleepBlockedReason }],
+					isError: true,
+					details: undefined,
+				};
 			}
 
 			const launch = classifyBashLaunch(commandToRun);
@@ -761,15 +784,12 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		if (event.toolName !== "jobs") {
 			jobManager.noteOtherToolCall();
 		}
-		if (isToolCallEventType("bash", event) && jobManager.runningBlockingCount() > 0 && config.sleepThresholdS > 0) {
+		if (isToolCallEventType("bash", event)) {
 			const rawCommand = event.input.command;
-			if (typeof rawCommand === "string" && rawCommand.length > 0) {
-				const check = checkSleepOrNoop(rawCommand, config.sleepThresholdS);
-				if (check.blocked) {
-					return {
-						block: true,
-						reason: formatSleepBlockedReason(check.kind, check.detail, jobManager.runningBlockingIds()),
-					};
+			if (typeof rawCommand === "string") {
+				const reason = checkBashSleepGuard(rawCommand);
+				if (reason !== undefined) {
+					return { block: true, reason };
 				}
 			}
 		}

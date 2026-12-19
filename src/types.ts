@@ -79,6 +79,7 @@ export interface SpawnedProcess {
 	readonly stderr: Readable | null;
 	readonly stdin: Writable | null;
 	onExit(cb: (code: number | null, signal: NodeJS.Signals | null) => void): void;
+	onClose?(cb: (code: number | null, signal: NodeJS.Signals | null) => void): void;
 	onError(cb: (err: Error) => void): void;
 	kill(signal?: NodeJS.Signals): boolean;
 }
@@ -114,6 +115,9 @@ export function createNodeProcessPort(): ProcessPort {
 				},
 				onExit(cb) {
 					child.once("exit", cb);
+				},
+				onClose(cb) {
+					child.once("close", cb);
 				},
 				onError(cb) {
 					child.once("error", cb);

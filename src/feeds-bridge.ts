@@ -502,19 +502,10 @@ export class FeedsBridge implements FeedProvider {
 			}
 		});
 
-		child.onError((err) => {
-			if (inst.status === "running" && !inst.stopRequested) {
-				inst.status = "faulted";
-				inst.lastError = `process error: ${err.message}`;
-				this.lastError = inst.lastError;
-			}
-			this.clearAdHocTimer(inst);
-			inst.child = null;
-			inst.resolveExit();
-			this.notifyStatus();
-		});
-
-		child.onExit((code, signal) => {
+		let finalized = false;
+		const finalize = (code: number | null, signal: NodeJS.Signals | null) => {
+			if (finalized) return;
+			finalized = true;
 			this.clearAdHocTimer(inst);
 			inst.child = null;
 			if (inst.status === "running") {
@@ -540,6 +531,32 @@ export class FeedsBridge implements FeedProvider {
 			}
 			inst.resolveExit();
 			this.notifyStatus();
+		};
+
+		child.onError((err) => {
+			if (finalized) return;
+			finalized = true;
+			if (inst.status === "running" && !inst.stopRequested) {
+				inst.status = "faulted";
+				inst.lastError = `process error: ${err.message}`;
+				this.lastError = inst.lastError;
+			}
+			this.clearAdHocTimer(inst);
+			inst.child = null;
+			inst.resolveExit();
+			this.notifyStatus();
+		});
+
+		child.onExit((code, signal) => {
+			// Wait for onClose when available so piped stdout/stderr finish draining
+			// before transitioning out of "running" (Node emits exit before close).
+			if (!child.onClose) {
+				finalize(code, signal);
+			}
+		});
+
+		child.onClose?.((code, signal) => {
+			finalize(code, signal);
 		});
 
 		this.notifyStatus();

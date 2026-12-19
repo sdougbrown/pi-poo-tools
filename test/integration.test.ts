@@ -412,6 +412,19 @@ describe("pi-poo-tools integration", () => {
 		assert.match(blocked.text, /Refused sleep/);
 		assert.match(blocked.text, /subscribe_feed/);
 
+		// Direct bash.execute (bypassing tool_call) is also blocked.
+		const bashTool = harness.tools.get("bash");
+		assert.ok(bashTool);
+		const directBlocked = await bashTool.execute("tc-direct", { command: "sleep 30" }, undefined, undefined, harness.ctx);
+		assert.equal(directBlocked.isError, true);
+		assert.match(directBlocked.content.map((c) => c.text).join("\n"), /Refused sleep/);
+
+		// Saved script starting with a blocking sleep is also blocked.
+		await harness.callTool("scripts", { action: "save", name: "sleeper", source: "sleep 30" });
+		const savedBlocked = await harness.callTool("bash", { saved: "sleeper" });
+		assert.equal(savedBlocked.isError, true);
+		assert.match(savedBlocked.text, /Refused sleep/);
+
 		await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
 	});
 
