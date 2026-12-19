@@ -1,6 +1,6 @@
 # `@dougbots/pi-poo-tools`
 
-Event-driven async jobs, session services, feeds, saved bash scripts, and `oppi` execution hygiene for [Pi](https://pi.dev) (1.4.0+). Built directly on [`@dougbots/agent-feeds-core`](https://www.npmjs.com/package/@dougbots/agent-feeds-core).
+Brings [poo](https://gopoo.dev)'s event-driven async jobs, session services, feeds, saved bash scripts, and `oppi` execution hygiene to [Pi](https://pi.dev) (1.4.0+). Built directly on [`@dougbots/agent-feeds-core`](https://www.npmjs.com/package/@dougbots/agent-feeds-core).
 
 ## Install
 
@@ -20,7 +20,7 @@ pi -e ./src/index.ts
 
 | Tool | Purpose |
 |---|---|
-| `bash` | Runs shell commands or saved scripts (`saved`). Foreground calls auto-promote to background jobs after `PI_POO_AUTO_BG_MS` (default `120s`). Supports `background: true`, trailing `&`, and session services (`nohup ... &` / `setsid ... &`). Uses `oppi` `SIGINT`-group → `SIGKILL` teardown, file-backed stdio, `\r` progress-bar stripping, and 1/3-head + 2/3-tail truncation with `grep -n` / `sed -n` spill pointers. |
+| `bash` | Runs shell commands or saved scripts (`saved`). Foreground calls auto-promote to background jobs after `pooTools.autoBgMs` / `PI_POO_AUTO_BG_MS` (default `120s`). Supports `background: true`, trailing `&`, and session services (`nohup ... &` / `setsid ... &`). Uses `oppi` `SIGINT`-group → `SIGKILL` teardown, file-backed stdio, `\r` progress-bar stripping, and 1/3-head + 2/3-tail truncation with `grep -n` / `sed -n` spill pointers. |
 | `jobs` | Unified management across bounded jobs, services, and feeds: `action: "list" \| "inspect" \| "cancel" \| "detach"`. Bounded live-job polls are guarded against unchanged repeat calls; services and ended jobs are exempt. |
 | `feeds` | Unified feed tool (`action: "list" \| "inspect" \| "subscribe" \| "cancel"`, defaults to `"list"`). `list` shows active/recent feeds plus available optional manifest feeds (with scope fields & descriptions) and built-in `timer (scope: schedule)`. `subscribe` connects configured feeds, built-in `timer` (`scope: { schedule: "10m" }`, Go duration or 5-field cron), or ad-hoc JSON-lines bash feeds (`command` or `saved`, optional `args`/`input`), with `once: true` and `until_job: "j1"`. `inspect` shows status, counters, `last error`, and detail (exempt from repeat-poll refusal). `cancel` stops an active subscription by `id`. |
 | `scripts` | Manages named, versioned bash scripts in the session (`list`, `save`, `inspect`, `remove`). Launches from `bash` or `feeds` pin the resolved revision. Persisted across session resume via `pi.appendEntry`. |
@@ -34,7 +34,7 @@ There is no `feeds_check` tool — `on_idle: "hold"` feeds coalesce automaticall
 
 ## Guardrails & Coaching
 
-- **Sleep / no-op guard**: while bounded jobs are running, `tool_call` blocks leading foreground `sleep >= PI_POO_SLEEP_THRESHOLD_S` (default `15s`) and standalone no-ops (`true`, `:`, literal `echo`/`printf`), coaching the model to end its turn or subscribe to a `timer` check-in.
+- **Sleep / no-op guard**: while bounded jobs are running, `tool_call` blocks leading foreground `sleep >= pooTools.sleepThresholdS` / `PI_POO_SLEEP_THRESHOLD_S` (default `15s`) and standalone no-ops (`true`, `:`, literal `echo`/`printf`), coaching the model to end its turn or subscribe to a `timer` check-in.
 - **Repeated-poll guard**: consecutive unchanged `jobs(action="list")` or bounded live `jobs(action="inspect")` calls are refused until another tool call or turn boundary occurs. `feeds(action="list")` and `feeds(action="inspect")` are exempt and never drain events.
 - **Coalesced event delivery**: job completions and feed events flow through one ordered queue with `steer` / `followUp` delivery, settling deferral, and `on_idle` hold/wake semantics.
 
