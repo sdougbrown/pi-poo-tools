@@ -253,6 +253,35 @@ export function escapeXml(value: string): string {
 		.replaceAll("'", "&apos;");
 }
 
+/** Decode standard XML named and numeric entities in a single pass (no double-unescaping). */
+export function unescapeXml(value: string): string {
+	if (!value.includes("&")) return value;
+	return value.replaceAll(/&(?:#(\d+)|#x([0-9a-fA-F]+)|amp|lt|gt|quot|apos);/g, (match, dec?: string, hex?: string) => {
+		if (dec !== undefined) {
+			const code = Number.parseInt(dec, 10);
+			return Number.isInteger(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+		}
+		if (hex !== undefined) {
+			const code = Number.parseInt(hex, 16);
+			return Number.isInteger(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+		}
+		switch (match) {
+			case "&lt;":
+				return "<";
+			case "&gt;":
+				return ">";
+			case "&quot;":
+				return '"';
+			case "&apos;":
+				return "'";
+			case "&amp;":
+				return "&";
+			default:
+				return match;
+		}
+	});
+}
+
 export interface JobElementInput {
 	id: string;
 	tool: string;

@@ -503,3 +503,78 @@ describe("formatBatch", () => {
 		assert.match(parts[3]!, /^<feed name="untrusted" id="f3">\n&lt;feed name=&quot;a&quot;&gt;x&lt;\/feed&gt;/);
 	});
 });
+
+describe("EventDisplayItem enrichment on details.items", () => {
+	it("stores unescaped job output and parsed feed body/data while keeping LLM XML unchanged", () => {
+		const fake = createFakeSink({ idle: false, settling: true });
+		const bus = new EventBus(makeConfig(), fake.sink);
+
+		bus.enqueueJob(
+			makeJobPayload("j20", {
+				elapsedMs: 381391,
+				stdout: 'result: <ok> & "done"\n',
+				stderr: "warn: x > 0",
+				summary: "gh pr checks 130 --watch",
+				logPath: "/tmp/j20.log",
+			}),
+		);
+		bus.enqueueFeed({
+			id: "git-feedback",
+			feedName: "git-feedback",
+			from: "github",
+			timestamp: 2,
+			delivery: "followUp",
+			onIdle: "wake",
+			content:
+				'<feed name="git-feedback" from="github"><data>{&quot;events&quot;:[{&quot;id&quot;:&quot;e28701&quot;,&quot;msg&quot;:&quot;a &lt; b &amp; c&quot;}]}</data>git-feedback: 1 new feedback event(s) on https://github.com/sdougbrown/daywatch/pull/130\ne28701 head_changed target</feed>',
+		});
+
+		fake.settling = false;
+		assert.equal(bus.onAgentSettled(), true);
+		const msg = fake.sent[0]!;
+
+		// LLM-facing XML stays escaped and framed.
+		assert.match(msg.content, /result: &lt;ok&gt; &amp; &quot;done&quot;/);
+		assert.match(msg.content, /<data>\{&quot;events&quot;:/);
+
+		const jobItem = msg.options.details.items[0]!;
+		assert.equal(jobItem.kind, "job");
+		if (jobItem.kind === "job") {
+			assert.equal(jobItem.id, "j20");
+			assert.equal(jobItem.tool, "bash");
+			assert.equal(jobItem.outcome, "completed");
+			assert.equal(jobItem.exitCode, 0);
+			assert.equal(jobItem.elapsedMs, 381391);
+			assert.equal(jobItem.summary, "gh pr checks 130 --watch");
+			assert.equal(jobItem.logPath, "/tmp/j20.log");
+			assert.equal(jobItem.body, 'result: <ok> & "done"\n[stderr]\nwarn: x > 0');
+		}
+
+		const feedItem = msg.options.details.items[1]!;
+		assert.equal(feedItem.kind, "feed");
+		if (feedItem.kind === "feed") {
+			assert.equal(feedItem.feedName, "git-feedback");
+			assert.equal(feedItem.from, "github");
+			assert.equal(
+				feedItem.body,
+				"git-feedback: 1 new feedback event(s) on https://github.com/sdougbrown/daywatch/pull/130\ne28701 head_changed target",
+			);
+			assert.equal(feedItem.data, '{"events":[{"id":"e28701","msg":"a < b & c"}]}');
+		}
+	});
+
+	it("caps oversized display bodies at OUTPUT_MAX_BYTES", () => {
+		const fake = createFakeSink({ idle: false });
+		const bus = new EventBus(makeConfig(), fake.sink);
+
+		const huge = "line\n".repeat(20_000);
+		bus.enqueueJob(makeJobPayload("j-big", { stdout: huge }));
+
+		const jobItem = fake.sent[0]!.options.details.items[0]!;
+		assert.equal(jobItem.kind, "job");
+		if (jobItem.kind === "job") {
+			assert.ok(Buffer.byteLength(jobItem.body, "utf8") < huge.length);
+			assert.match(jobItem.body, /elided/);
+		}
+	});
+});

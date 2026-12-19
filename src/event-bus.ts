@@ -1,12 +1,15 @@
-import { escapeXml, renderJobElement } from "./output.ts";
-import type {
-	DeliveryMode,
-	FeedQueueItem,
-	JobQueueItem,
-	JobResultPayload,
-	OnIdleMode,
-	PooToolsConfig,
-	QueueItem,
+import { escapeXml, renderJobElement, truncateHeadTail, unescapeXml } from "./output.ts";
+import {
+	OUTPUT_MAX_BYTES,
+	type DeliveryMode,
+	type FeedQueueItem,
+	type HeldReason,
+	type JobOutcome,
+	type JobQueueItem,
+	type JobResultPayload,
+	type OnIdleMode,
+	type PooToolsConfig,
+	type QueueItem,
 } from "./types.ts";
 
 export const EVENT_CUSTOM_TYPE = "pi-poo-tools";
@@ -16,8 +19,37 @@ export const TIMER_FEED_BACKLOG = 1;
 export type EventTrigger = "job" | "feed" | "user_turn";
 export type EventDeliveryMode = "steer" | "followUp" | "nextTurn";
 
+export interface JobDisplayItem {
+	kind: "job";
+	seq: number;
+	id: string;
+	tool: string;
+	outcome: JobOutcome;
+	exitCode?: number | null;
+	signal?: NodeJS.Signals | null;
+	elapsedMs: number;
+	summary?: string;
+	body: string;
+	logPath?: string;
+	heldReason?: HeldReason;
+}
+
+export interface FeedDisplayItem {
+	kind: "feed";
+	seq: number;
+	id: string;
+	feedName: string;
+	from?: string;
+	body: string;
+	/** Raw unescaped content extracted from `<data>...</data>` when present. */
+	data?: string;
+	heldReason?: HeldReason;
+}
+
+export type EventDisplayItem = JobDisplayItem | FeedDisplayItem;
+
 export interface EventDeliveryDetails {
-	items: QueueItem[];
+	items: EventDisplayItem[];
 	count: number;
 	jobCount: number;
 	feedCount: number;
@@ -116,6 +148,169 @@ function triggerFor(items: readonly QueueItem[]): "job" | "feed" {
 	return items.some((item) => item.kind === "job") ? "job" : "feed";
 }
 
+function capDisplayText(text: string): string {
+	if (text.length === 0) return "";
+	if (Buffer.byteLength(text, "utf8") <= OUTPUT_MAX_BYTES) return text;
+	return truncateHeadTail(text, { maxBytes: OUTPUT_MAX_BYTES, maxLines: Number.MAX_SAFE_INTEGER }).text;
+}
+
+function parseXmlAttrs(rawAttrs: string): Record<string, string> {
+	const attrs: Record<string, string> = {};
+	const re = /([a-zA-Z_][\w-]*)="([^"]*)"/g;
+	for (const match of rawAttrs.matchAll(re)) {
+		const key = match[1];
+		const value = match[2];
+		if (key !== undefined && value !== undefined) {
+			attrs[key] = unescapeXml(value);
+		}
+	}
+	return attrs;
+}
+
+function isSingleFeedWrapper(trimmed: string): boolean {
+	return trimmed.startsWith("<feed ") && trimmed.endsWith("</feed>") && !trimmed.slice(6).includes("<feed ");
+}
+
+/** Extract clean unescaped human text, metadata, and optional `<data>` payload from a feed item's content. */
+export function parseFeedContent(
+	rawContent: string,
+	fallbackName: string,
+	fallbackFrom?: string,
+): { feedName: string; from?: string; body: string; data?: string; id?: string } {
+	const trimmed = rawContent.trim();
+	if (!isSingleFeedWrapper(trimmed)) {
+		return {
+			feedName: fallbackName,
+			from: fallbackFrom,
+			body: rawContent,
+		};
+	}
+
+	const openTagEnd = trimmed.indexOf(">");
+	if (openTagEnd === -1) {
+		return {
+			feedName: fallbackName,
+			from: fallbackFrom,
+			body: rawContent,
+		};
+	}
+
+	const attrs = parseXmlAttrs(trimmed.slice("<feed ".length, openTagEnd));
+	const feedName = attrs.name || fallbackName;
+	const from = attrs.from || fallbackFrom;
+	const id = attrs.id || undefined;
+	const inner = trimmed.slice(openTagEnd + 1, trimmed.length - "</feed>".length);
+
+	let data: string | undefined;
+	let humanRaw = inner;
+	const dataMatch = /<data>([\s\S]*?)<\/data>/.exec(inner);
+	if (dataMatch && dataMatch[1] !== undefined) {
+		const unescapedData = unescapeXml(dataMatch[1]).trim();
+		if (unescapedData.length > 0) data = unescapedData;
+		humanRaw = inner.slice(0, dataMatch.index) + inner.slice(dataMatch.index + dataMatch[0].length);
+	}
+
+	const body = unescapeXml(humanRaw).trim();
+	return { feedName, from, body, data, id };
+}
+
+function parseJobOutcome(raw: string | undefined): JobOutcome {
+	if (raw === "completed" || raw === "failed" || raw === "timed_out" || raw === "cancelled") {
+		return raw;
+	}
+	return "completed";
+}
+
+/** Parse older persisted `<job>` / `<feed>` XML message content into display items when `details.items` is absent. */
+export function parseLegacyEventContent(rawContent: string): EventDisplayItem[] {
+	const items: EventDisplayItem[] = [];
+	const re = /<(job|feed)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1>)/g;
+	let seq = 0;
+	for (const match of rawContent.matchAll(re)) {
+		const tag = match[1];
+		const rawAttrs = match[2] ?? "";
+		const rawInner = match[3] ?? "";
+		const attrs = parseXmlAttrs(rawAttrs);
+		seq++;
+
+		if (tag === "job") {
+			const exitRaw = attrs.exit_code;
+			const exitParsed = exitRaw !== undefined && exitRaw !== "" ? Number(exitRaw) : undefined;
+			const elapsedRaw = attrs.elapsed_ms;
+			const elapsedParsed = elapsedRaw !== undefined && elapsedRaw !== "" ? Number(elapsedRaw) : 0;
+			const item: JobDisplayItem = {
+				kind: "job",
+				seq,
+				id: attrs.id || `j${seq}`,
+				tool: attrs.tool || "bash",
+				outcome: parseJobOutcome(attrs.outcome),
+				elapsedMs: Number.isFinite(elapsedParsed) ? elapsedParsed : 0,
+				body: unescapeXml(rawInner).replace(/^\r?\n/, "").replace(/\r?\n$/, ""),
+			};
+			if (exitParsed !== undefined && Number.isFinite(exitParsed)) item.exitCode = exitParsed;
+			if (attrs.signal) item.signal = attrs.signal as NodeJS.Signals;
+			if (attrs.log) item.logPath = attrs.log;
+			items.push(item);
+			continue;
+		}
+
+		let data: string | undefined;
+		let humanRaw = rawInner;
+		const dataMatch = /<data>([\s\S]*?)<\/data>/.exec(rawInner);
+		if (dataMatch && dataMatch[1] !== undefined) {
+			const unescapedData = unescapeXml(dataMatch[1]).trim();
+			if (unescapedData.length > 0) data = unescapedData;
+			humanRaw = rawInner.slice(0, dataMatch.index) + rawInner.slice(dataMatch.index + dataMatch[0].length);
+		}
+		const item: FeedDisplayItem = {
+			kind: "feed",
+			seq,
+			id: attrs.id || attrs.name || `f${seq}`,
+			feedName: attrs.name || "feed",
+			body: unescapeXml(humanRaw).trim(),
+		};
+		if (attrs.from) item.from = attrs.from;
+		if (data !== undefined) item.data = data;
+		items.push(item);
+	}
+	return items;
+}
+
+/** Convert a queued job or feed item into a compact, unescaped display item for TUI rendering. */
+export function toDisplayItem(item: QueueItem): EventDisplayItem {
+	if (item.kind === "job") {
+		const { payload } = item;
+		const display: JobDisplayItem = {
+			kind: "job",
+			seq: item.seq,
+			id: payload.id,
+			tool: payload.tool,
+			outcome: payload.outcome,
+			elapsedMs: payload.elapsedMs,
+			body: capDisplayText(formatJobBody(payload)),
+		};
+		if (payload.exitCode !== undefined) display.exitCode = payload.exitCode;
+		if (payload.signal !== undefined) display.signal = payload.signal;
+		if (payload.summary !== undefined && payload.summary.length > 0) display.summary = payload.summary;
+		if (payload.logPath !== undefined && payload.logPath.length > 0) display.logPath = payload.logPath;
+		if (item.heldReason !== undefined) display.heldReason = item.heldReason;
+		return display;
+	}
+
+	const parsed = parseFeedContent(item.content, item.feedName, item.from);
+	const display: FeedDisplayItem = {
+		kind: "feed",
+		seq: item.seq,
+		id: item.id,
+		feedName: parsed.feedName,
+		body: capDisplayText(parsed.body),
+	};
+	if (parsed.from !== undefined && parsed.from.length > 0) display.from = parsed.from;
+	if (parsed.data !== undefined && parsed.data.length > 0) display.data = capDisplayText(parsed.data);
+	if (item.heldReason !== undefined) display.heldReason = item.heldReason;
+	return display;
+}
+
 function buildDetails(
 	items: QueueItem[],
 	trigger: EventTrigger,
@@ -131,7 +326,7 @@ function buildDetails(
 		else feedCount++;
 	}
 	return {
-		items,
+		items: items.map(toDisplayItem),
 		count: items.length,
 		jobCount,
 		feedCount,
