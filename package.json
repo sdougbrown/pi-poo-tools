@@ -33,7 +33,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@dougbots/agent-feeds-core": "^0.4.0"
+    "@dougbots/agent-feeds-core": "^0.4.1"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

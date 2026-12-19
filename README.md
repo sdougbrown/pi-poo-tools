@@ -57,5 +57,3 @@ There is no `feeds_check` tool — `on_idle: "hold"` feeds coalesce automaticall
 npm run typecheck   # tsc --noEmit (zero-build Node 22 native TS)
 npm test            # node --test test/*.test.ts
 ```
-
-Note: `src/agent-feeds-core.d.ts` carries temporary ambient declarations for `@dougbots/agent-feeds-core@0.4.0` because its published tarball ships `dist/index-CVt21cif.d.ts` instead of `dist/index.d.ts`.
