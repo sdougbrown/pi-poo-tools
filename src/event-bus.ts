@@ -407,9 +407,22 @@ export class EventBus {
 
 	flush(): boolean {
 		if (this.queue.length === 0) return false;
-		if (this.sink.isSettling?.()) return false;
+		let settling = false;
+		try {
+			settling = Boolean(this.sink.isSettling?.());
+		} catch {
+			return false;
+		}
+		if (settling) return false;
 
-		if (!this.sink.isIdle()) {
+		let idle: boolean;
+		try {
+			idle = this.sink.isIdle();
+		} catch {
+			return false;
+		}
+
+		if (!idle) {
 			return this.flushStreaming();
 		}
 		return this.flushIdle();

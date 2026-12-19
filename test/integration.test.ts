@@ -128,9 +128,14 @@ interface MockHarness {
 	widgets: Map<string, unknown>;
 	notifications: Array<{ message: string; type?: string }>;
 	setIdle(idle: boolean): void;
-	callTool(name: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<{ text: string; isError: boolean; details: unknown; structuredContent: unknown }>;
-	emit(eventName: string, event: unknown): Promise<unknown[]>;
+	invalidate(): void;
+	createFreshCtx(): ExtensionToolContext;
+	callTool(name: string, params: Record<string, unknown>, signal?: AbortSignal, overrideCtx?: ExtensionToolContext): Promise<{ text: string; isError: boolean; details: unknown; structuredContent: unknown }>;
+	emit(eventName: string, event: unknown, overrideCtx?: ExtensionContext): Promise<unknown[]>;
 }
+
+const STALE_CTX_MESSAGE =
+	"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload().";
 
 function createMockHarness(cwd: string): MockHarness {
 	const tools = new Map<string, { execute: (...args: unknown[]) => Promise<{ content: { type: string; text: string }[]; isError?: boolean; details?: unknown; structuredContent?: unknown }> }>();
@@ -143,29 +148,61 @@ function createMockHarness(cwd: string): MockHarness {
 	const widgets = new Map<string, unknown>();
 	const notifications: Array<{ message: string; type?: string }> = [];
 	let idle = true;
+	let stale = false;
 	let callSeq = 0;
 
-	const ctx = {
-		cwd,
-		hasUI: true,
-		mode: "tui",
-		isIdle: () => idle,
-		sessionManager: {
-			getSessionId: () => "sess-test-1",
-			getBranch: () => entries,
-		},
-		ui: {
+	const assertActive = () => {
+		if (stale) throw new Error(STALE_CTX_MESSAGE);
+	};
+
+	const makeCtx = (assertFn: () => void, sessionId: string): ExtensionToolContext => {
+		const ui = {
 			setStatus(key: string, text: string | undefined) {
+				assertFn();
 				statuses.set(key, text);
 			},
 			setWidget(key: string, content: unknown) {
+				assertFn();
 				widgets.set(key, content);
 			},
 			notify(message: string, type?: string) {
+				assertFn();
 				notifications.push({ message, type });
 			},
-		},
-	} as unknown as ExtensionToolContext;
+		};
+		const sessionManager = {
+			getSessionId: () => sessionId,
+			getBranch: () => entries,
+		};
+		return {
+			get cwd() {
+				assertFn();
+				return cwd;
+			},
+			get hasUI() {
+				assertFn();
+				return true;
+			},
+			get mode() {
+				assertFn();
+				return "tui";
+			},
+			isIdle: () => {
+				assertFn();
+				return idle;
+			},
+			get sessionManager() {
+				assertFn();
+				return sessionManager;
+			},
+			get ui() {
+				assertFn();
+				return ui;
+			},
+		} as unknown as ExtensionToolContext;
+	};
+
+	const ctx = makeCtx(assertActive, "sess-test-1");
 
 	const pi = {
 		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) {
@@ -193,25 +230,28 @@ function createMockHarness(cwd: string): MockHarness {
 			message: { customType: string; content: string; display: boolean; details: unknown },
 			options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 		) {
+			assertActive();
 			sentMessages.push({ ...message, options });
 		},
 		appendEntry(customType: string, data?: unknown) {
+			assertActive();
 			entries.push({ type: "custom", customType, data });
 		},
 	} as unknown as ExtensionAPI;
 
-	const emit = async (eventName: string, event: unknown): Promise<unknown[]> => {
+	const emit = async (eventName: string, event: unknown, overrideCtx?: ExtensionContext): Promise<unknown[]> => {
 		const list = handlers.get(eventName) ?? [];
 		const results: unknown[] = [];
 		for (const fn of list) {
-			results.push(await fn(event, ctx));
+			results.push(await fn(event, overrideCtx ?? ctx));
 		}
 		return results;
 	};
 
-	const callTool = async (name: string, params: Record<string, unknown>, signal?: AbortSignal) => {
+	const callTool = async (name: string, params: Record<string, unknown>, signal?: AbortSignal, overrideCtx?: ExtensionToolContext) => {
+		const activeCtx = overrideCtx ?? ctx;
 		const toolCallId = `tc-${++callSeq}`;
-		const gateResults = await emit("tool_call", { type: "tool_call", toolCallId, toolName: name, input: params });
+		const gateResults = await emit("tool_call", { type: "tool_call", toolCallId, toolName: name, input: params }, activeCtx);
 		for (const res of gateResults) {
 			if (res && typeof res === "object" && (res as { block?: boolean }).block) {
 				return {
@@ -224,7 +264,7 @@ function createMockHarness(cwd: string): MockHarness {
 		}
 		const tool = tools.get(name);
 		assert.ok(tool, `tool "${name}" should be registered`);
-		const result = await tool.execute(toolCallId, params, signal, undefined, ctx);
+		const result = await tool.execute(toolCallId, params, signal, undefined, activeCtx);
 		return {
 			text: result.content.map((c) => c.text).join("\n"),
 			isError: result.isError === true,
@@ -247,6 +287,14 @@ function createMockHarness(cwd: string): MockHarness {
 		notifications,
 		setIdle(next) {
 			idle = next;
+		},
+		invalidate() {
+			stale = true;
+		},
+		createFreshCtx() {
+			return makeCtx(() => {
+				// fresh context stays active
+			}, "sess-test-2");
 		},
 		callTool,
 		emit,
@@ -877,5 +925,197 @@ describe("pi-poo-tools integration", () => {
 		} finally {
 			await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
 		}
+	});
+});
+
+describe("pi-poo-tools stale ctx shutdown safety", () => {
+	async function withNoUnhandledErrors(fn: () => Promise<void>): Promise<void> {
+		const errors: unknown[] = [];
+		const onRejection = (reason: unknown) => errors.push(reason);
+		const onException = (err: unknown) => errors.push(err);
+		process.on("unhandledRejection", onRejection);
+		process.on("uncaughtException", onException);
+		try {
+			await fn();
+			await new Promise((r) => setTimeout(r, 20));
+		} finally {
+			process.off("unhandledRejection", onRejection);
+			process.off("uncaughtException", onException);
+		}
+		assert.deepEqual(errors, [], `unexpected async errors: ${errors.map(String).join("; ")}`);
+	}
+
+	for (const reason of ["reload", "new", "fork", "resume", "quit"] as const) {
+		it(`does not touch stale ctx/pi when a background job completes after session_shutdown(${reason})`, async () => {
+			await withNoUnhandledErrors(async () => {
+				const dir = makeTempDir();
+				const harness = createMockHarness(dir);
+				const fake = createFakeProcessPort();
+				createPooRuntime(harness.pi, {
+					config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+					processPort: fake.port,
+					spillDir: dir,
+					feedEntries: [],
+				});
+
+				await harness.emit("session_start", { type: "session_start", reason: "startup" });
+				const started = await harness.callTool("bash", { command: `job-${reason}`, background: true });
+				assert.equal(started.isError, false);
+				const proc = fake.spawned[0]!;
+
+				await harness.emit("session_shutdown", { type: "session_shutdown", reason });
+				harness.invalidate();
+
+				if (reason === "reload") {
+					assert.equal(proc.isAlive(), true, "reload must keep OS job process alive");
+					proc.stdout.write("late output after shutdown\n");
+					proc.emitExit(0, null);
+				} else {
+					assert.equal(proc.isAlive(), false, `${reason} must stop contained job process`);
+				}
+
+				const sentBefore = harness.sentMessages.length;
+				await new Promise((r) => setImmediate(r));
+				assert.equal(harness.sentMessages.length, sentBefore);
+			});
+		});
+	}
+
+	it("does not touch stale ctx/pi when a late completion callback runs after session_shutdown(new)", async () => {
+		await withNoUnhandledErrors(async () => {
+			const dir = makeTempDir();
+			const harness = createMockHarness(dir);
+			const fake = createFakeProcessPort();
+			const runtime = createPooRuntime(harness.pi, {
+				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+				processPort: fake.port,
+				spillDir: dir,
+				feedEntries: [],
+			});
+
+			await harness.emit("session_start", { type: "session_start", reason: "startup" });
+			const reg = runtime.jobManager.registerJob({
+				tool: "bash",
+				kind: "bounded",
+				command: "late-job",
+			});
+			assert.equal(reg.ok, true);
+			await harness.emit("session_shutdown", { type: "session_shutdown", reason: "new" });
+			harness.invalidate();
+
+			// Simulate a completion resolving right after session_shutdown invalidated ctx/pi.
+			const sentBefore = harness.sentMessages.length;
+			runtime.jobManager.completeJob({
+				id: reg.record.id,
+				outcome: "completed",
+				exitCode: 0,
+				stdout: "late result",
+			});
+			await new Promise((r) => setImmediate(r));
+			assert.equal(harness.sentMessages.length, sentBefore);
+		});
+	});
+
+	for (const reason of ["reload", "quit"] as const) {
+		it(`does not touch stale ctx/pi when a feed emits right after session_shutdown(${reason})`, async () => {
+			await withNoUnhandledErrors(async () => {
+				const dir = makeTempDir();
+				const harness = createMockHarness(dir);
+				const fake = createFakeProcessPort();
+				const runtime = createPooRuntime(harness.pi, {
+					config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+					processPort: fake.port,
+					spillDir: dir,
+					feedEntries: [],
+				});
+
+				await harness.emit("session_start", { type: "session_start", reason: "startup" });
+				const sub = await harness.callTool("feeds", { action: "subscribe", command: "watch-events" });
+				assert.equal(sub.isError, false);
+				const proc = fake.spawned[0]!;
+
+				await harness.emit("session_shutdown", { type: "session_shutdown", reason });
+				harness.invalidate();
+
+				const sentBefore = harness.sentMessages.length;
+				// Simulate a buffered feed chunk arriving after shutdown invalidated ctx/pi.
+				proc.stdout.emit("data", Buffer.from(`${JSON.stringify({ message: "late feed event" })}\n`));
+				runtime.eventBus.enqueueFeed({
+					id: "late-f1",
+					feedName: "watcher",
+					timestamp: Date.now(),
+					content: "late feed item",
+					delivery: "steer",
+					onIdle: "wake",
+				});
+				await new Promise((r) => setImmediate(r));
+				assert.equal(harness.sentMessages.length, sentBefore);
+			});
+		});
+	}
+
+	it("does not touch stale ctx/pi when a duration warning fires after session_shutdown or with a stale ctx", async () => {
+		await withNoUnhandledErrors(async () => {
+			const dir = makeTempDir();
+			const harness = createMockHarness(dir);
+			const fake = createFakeProcessPort();
+			const scheduled: Array<() => void> = [];
+			createPooRuntime(harness.pi, {
+				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+				processPort: fake.port,
+				spillDir: dir,
+				feedEntries: [],
+				setTimer: (fn) => {
+					scheduled.push(fn);
+					return scheduled.length as unknown as ReturnType<typeof setTimeout>;
+				},
+				clearTimer: () => {
+					// intentionally leave callback intact so we can simulate a racing timer fire
+				},
+			});
+
+			await harness.emit("session_start", { type: "session_start", reason: "startup" });
+			const started = await harness.callTool("bash", { command: "long-job", background: true, timeout: 60 });
+			assert.equal(started.isError, false);
+			assert.ok(scheduled.length >= 1, "duration warning timer should be scheduled");
+
+			// Case A: timer fires after ctx became stale even before session_shutdown runs.
+			harness.invalidate();
+			for (const fire of scheduled) fire();
+
+			// Case B: session_shutdown runs against the already-stale ctx without throwing.
+			await harness.emit("session_shutdown", { type: "session_shutdown", reason: "reload" });
+			for (const fire of scheduled) fire();
+			fake.spawned[0]!.emitExit(0, null);
+		});
+	});
+
+	it("resumes cleanly when session_start supplies a fresh ctx after session_shutdown", async () => {
+		await withNoUnhandledErrors(async () => {
+			const dir = makeTempDir();
+			const harness = createMockHarness(dir);
+			const fake = createFakeProcessPort();
+			createPooRuntime(harness.pi, {
+				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+				processPort: fake.port,
+				spillDir: dir,
+				feedEntries: [],
+			});
+
+			await harness.emit("session_start", { type: "session_start", reason: "startup" });
+			await harness.callTool("bash", { command: "first-session-job", background: true });
+			await harness.emit("session_shutdown", { type: "session_shutdown", reason: "new" });
+			harness.invalidate();
+
+			// Simulate a host reusing the runtime with a fresh active ctx.
+			const freshCtx = harness.createFreshCtx();
+			await harness.emit("session_start", { type: "session_start", reason: "new" }, freshCtx);
+
+			// Verify status bar updates and tool calls work cleanly on the new ctx without throwing.
+			const jobsRes = await harness.callTool("jobs", { action: "list" }, undefined, freshCtx);
+			assert.equal(jobsRes.isError, false);
+			assert.equal(harness.statuses.get("poo"), undefined);
+			await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, freshCtx);
+		});
 	});
 });

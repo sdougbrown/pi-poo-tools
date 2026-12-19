@@ -35,7 +35,7 @@ import {
 	type ProcessPort,
 	type ScriptRecord,
 } from "./types.ts";
-import { createEventMessageRenderer, setForegroundHint, updateStatusBar } from "./ui.ts";
+import { createEventMessageRenderer, isStaleContextError, setForegroundHint, updateStatusBar } from "./ui.ts";
 
 const SCRIPTS_ENTRY_TYPE = "pi-poo-scripts";
 const BASH_OUTPUT_SCHEMA = Type.Object({
@@ -123,8 +123,55 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 
 	const scriptStore = new ScriptStore({ now });
 
+	const markStaleIfError = (err: unknown): boolean => {
+		if (!isStaleContextError(err)) return false;
+		lastCtx = undefined;
+		shuttingDown = true;
+		return true;
+	};
+
+	const setLastCtx = (ctx: ExtensionContext | undefined) => {
+		if (ctx && !shuttingDown) lastCtx = ctx;
+	};
+
+	const safeNotify = (ctx: ExtensionContext | undefined, message: string, type: "info" | "warning" | "error") => {
+		if (shuttingDown || !ctx) return;
+		try {
+			if (ctx.hasUI) ctx.ui.notify(message, type);
+		} catch (err) {
+			if (isStaleContextError(err) && ctx === lastCtx) {
+				lastCtx = undefined;
+				shuttingDown = true;
+			}
+		}
+	};
+
+	const refreshStatus = () => {
+		if (shuttingDown || !lastCtx) return;
+		if (!updateStatusBar(lastCtx, jobManager.runningCounts())) {
+			lastCtx = undefined;
+			shuttingDown = true;
+		}
+	};
+
+	const updateForegroundHint = (active: boolean) => {
+		if (shuttingDown || !lastCtx) return;
+		if (!setForegroundHint(lastCtx, active, config.showHints)) {
+			lastCtx = undefined;
+			shuttingDown = true;
+		}
+	};
+
 	const eventBus = new EventBus(config, {
-		isIdle: () => (lastCtx ? lastCtx.isIdle() : true),
+		isIdle: () => {
+			if (shuttingDown || !lastCtx) return true;
+			try {
+				return lastCtx.isIdle();
+			} catch (err) {
+				markStaleIfError(err);
+				throw err;
+			}
+		},
 		isSettling: () => isSettling,
 		sendMessage(content: string, options: EventDeliveryOptions): boolean {
 			if (shuttingDown) return false;
@@ -142,7 +189,8 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 					},
 				);
 				return true;
-			} catch {
+			} catch (err) {
+				markStaleIfError(err);
 				return false;
 			}
 		},
@@ -155,19 +203,27 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		setTimer: deps?.setTimer as ((fn: () => void, ms: number) => ReturnType<typeof setTimeout>) | undefined,
 		clearTimer: deps?.clearTimer as ((handle: ReturnType<typeof setTimeout>) => void) | undefined,
 		onJobCompleted(payload) {
-			if (!shuttingDown) {
-				eventBus.enqueueJob(payload, {
-					delivery: "steer",
-					onIdle: config.onIdle,
-					timestamp: now(),
-				});
-			}
+			if (shuttingDown) return;
+			eventBus.enqueueJob(payload, {
+				delivery: "steer",
+				onIdle: config.onIdle,
+				timestamp: now(),
+			});
 			refreshStatus();
 		},
 		onDurationWarning({ id, elapsedMs, timeoutMs }) {
 			if (shuttingDown) return;
 			const content = formatDurationBudgetWarning(id, elapsedMs, timeoutMs);
-			const busy = lastCtx !== undefined && !lastCtx.isIdle();
+			let busy = false;
+			if (lastCtx !== undefined) {
+				try {
+					busy = !lastCtx.isIdle();
+				} catch (err) {
+					markStaleIfError(err);
+					if (shuttingDown) return;
+				}
+			}
+			if (shuttingDown) return;
 			try {
 				pi.sendMessage(
 					{
@@ -178,15 +234,11 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 					},
 					{ deliverAs: "steer", triggerTurn: busy },
 				);
-			} catch {
-				// Best-effort warning.
+			} catch (err) {
+				markStaleIfError(err);
 			}
 		},
 	});
-
-	const refreshStatus = () => {
-		updateStatusBar(lastCtx, jobManager.runningCounts());
-	};
 
 	const feedsBridge = new FeedsBridge({
 		processPort: port,
@@ -198,6 +250,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		onFeedItem(item) {
 			if (shuttingDown) return false;
 			eventBus.enqueueFeed(item);
+			if (shuttingDown) return false;
 			refreshStatus();
 			return true;
 		},
@@ -208,32 +261,36 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 	jobManager.setFeedProvider(feedsBridge);
 
 	const promoteActiveForeground = (ctx?: ExtensionContext): number => {
-		if (ctx) lastCtx = ctx;
+		setLastCtx(ctx);
 		let count = 0;
 		for (const handle of [...activeForeground]) {
 			const res = handle.promoteToBackground();
 			if (res.promoted) count++;
 		}
-		setForegroundHint(lastCtx, activeForeground.size > 0, config.showHints);
+		updateForegroundHint(activeForeground.size > 0);
 		return count;
 	};
 
 	const wireBackgroundCompletion = (jobId: string, handle: RunningBashHandle, summary: string) => {
-		void handle.completion.then((done) => {
-			jobManager.completeJob({
-				id: jobId,
-				outcome: done.outcome,
-				exitCode: done.exitCode,
-				signal: done.signal,
-				stdout: done.stdout,
-				stderr: done.stderr,
-				summary,
-				truncated: done.truncated,
-				logPath: done.logPath,
-				stderrPath: done.stderrPath,
+		void handle.completion
+			.then((done) => {
+				jobManager.completeJob({
+					id: jobId,
+					outcome: done.outcome,
+					exitCode: done.exitCode,
+					signal: done.signal,
+					stdout: done.stdout,
+					stderr: done.stderr,
+					summary,
+					truncated: done.truncated,
+					logPath: done.logPath,
+					stderrPath: done.stderrPath,
+				});
+				refreshStatus();
+			})
+			.catch((err) => {
+				markStaleIfError(err);
 			});
-			refreshStatus();
-		});
 	};
 
 	const buildControlHandle = (handle: RunningBashHandle) => ({
@@ -278,7 +335,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		outputSchema: BASH_OUTPUT_SCHEMA,
 		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
-			lastCtx = ctx;
+			setLastCtx(ctx);
 			const hasCommand = params.command !== undefined && params.command.length > 0;
 			const hasSaved = params.saved !== undefined && params.saved.length > 0;
 			if (hasCommand === hasSaved) {
@@ -391,10 +448,10 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 						shell: deps?.shell,
 						registerActiveForeground(handle) {
 							activeForeground.add(handle);
-							setForegroundHint(lastCtx, true, config.showHints);
+							updateForegroundHint(true);
 							return () => {
 								activeForeground.delete(handle);
-								setForegroundHint(lastCtx, activeForeground.size > 0, config.showHints);
+								updateForegroundHint(activeForeground.size > 0);
 							};
 						},
 					},
@@ -519,7 +576,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		),
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			lastCtx = ctx;
+			setLastCtx(ctx);
 			const result = await jobManager.executeAction({
 				action: params.action,
 				job: params.job,
@@ -565,7 +622,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		),
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			lastCtx = ctx;
+			setLastCtx(ctx);
 			const rawAction = (params.action as string | undefined) ?? "list";
 			const hasSubscribeArgs =
 				params.feed !== undefined ||
@@ -814,7 +871,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		),
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			lastCtx = ctx;
+			setLastCtx(ctx);
 			const action = params.action ?? "list";
 			switch (action) {
 				case "list": {
@@ -881,12 +938,11 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		description: "Move running foreground bash command(s) to the background",
 		handler: async (_args, ctx) => {
 			const moved = promoteActiveForeground(ctx);
-			if (ctx.hasUI) {
-				ctx.ui.notify(
-					moved > 0 ? `Moved ${moved} command(s) to the background.` : "No foreground bash command is running.",
-					"info",
-				);
-			}
+			safeNotify(
+				ctx,
+				moved > 0 ? `Moved ${moved} command(s) to the background.` : "No foreground bash command is running.",
+				"info",
+			);
 		},
 	});
 
@@ -894,8 +950,8 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		description: "Move running foreground bash command(s) to the background",
 		handler: (ctx) => {
 			const moved = promoteActiveForeground(ctx);
-			if (moved > 0 && ctx.hasUI) {
-				ctx.ui.notify(`Moved ${moved} command(s) to the background.`, "info");
+			if (moved > 0) {
+				safeNotify(ctx, `Moved ${moved} command(s) to the background.`, "info");
 			}
 		},
 	});
@@ -925,30 +981,35 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 				manifestPaths: deps?.manifestPaths,
 			});
 		} catch (err) {
-			if (ctx.hasUI) {
-				ctx.ui.notify(`agent-feeds failed to start: ${err instanceof Error ? err.message : String(err)}`, "warning");
-			}
+			safeNotify(ctx, `agent-feeds failed to start: ${err instanceof Error ? err.message : String(err)}`, "warning");
 		}
 		refreshStatus();
 	});
 
 	pi.on("session_shutdown", async (event) => {
+		// Pi 1.10.0 invalidates ctx/pi immediately after session_shutdown resolves for
+		// reload, new, fork, resume, and quit. Clear UI while ctx is still active, then
+		// detach lastCtx and set shuttingDown synchronously before any await so async
+		// callbacks can never touch a stale ctx or pi.
+		const ctxAtShutdown = lastCtx;
+		shuttingDown = true;
 		isSettling = false;
-		setForegroundHint(lastCtx, false, config.showHints);
+		lastCtx = undefined;
+		setForegroundHint(ctxAtShutdown, false, config.showHints);
+		updateStatusBar(ctxAtShutdown, { bounded: 0, service: 0, feeds: 0 });
 		if (event.reason === "reload") {
 			await jobManager.shutdown({ keepRunning: true });
 			await feedsBridge.stop();
+			eventBus.clear();
 			return;
 		}
-		shuttingDown = true;
 		await jobManager.shutdown({ keepRunning: false });
 		await feedsBridge.stop();
 		eventBus.clear();
-		updateStatusBar(lastCtx, { bounded: 0, service: 0, feeds: 0 });
 	});
 
 	pi.on("tool_call", (event, ctx) => {
-		lastCtx = ctx;
+		setLastCtx(ctx);
 		if (event.toolName !== "jobs") {
 			jobManager.noteOtherToolCall();
 		}
@@ -965,7 +1026,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
-		lastCtx = ctx;
+		setLastCtx(ctx);
 		if (event.messageType !== "user") return undefined;
 		const bundle = eventBus.drainHeldForUserTurn();
 		eventBus.onUserTurnStart();
@@ -981,7 +1042,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 	});
 
 	pi.on("turn_start", (_event, ctx) => {
-		lastCtx = ctx;
+		setLastCtx(ctx);
 		if (isSettling) {
 			isSettling = false;
 			eventBus.onAgentSettled();
@@ -990,17 +1051,17 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 	});
 
 	pi.on("turn_end", (_event, ctx) => {
-		lastCtx = ctx;
+		setLastCtx(ctx);
 		jobManager.noteTurnBoundary();
 	});
 
 	pi.on("agent_before_settle", (_event, ctx) => {
-		lastCtx = ctx;
+		setLastCtx(ctx);
 		isSettling = true;
 	});
 
 	pi.on("agent_settled", (_event, ctx) => {
-		lastCtx = ctx;
+		setLastCtx(ctx);
 		isSettling = false;
 		eventBus.onAgentSettled();
 		refreshStatus();

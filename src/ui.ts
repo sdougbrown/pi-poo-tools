@@ -34,16 +34,34 @@ export function formatStatusText(counts: StatusCounts): string | undefined {
 	return `poo: ${parts.join(" · ")}`;
 }
 
-export function updateStatusBar(ctx: ExtensionContext | undefined, counts: StatusCounts): void {
-	if (!ctx?.hasUI) return;
-	ctx.ui.setStatus(STATUS_KEY, formatStatusText(counts));
+export function isStaleContextError(err: unknown): boolean {
+	return err instanceof Error && /stale after session replacement or reload/i.test(err.message);
 }
 
-export function setForegroundHint(ctx: ExtensionContext | undefined, active: boolean, showHints: boolean): void {
-	if (!ctx?.hasUI) return;
-	ctx.ui.setWidget(HINT_WIDGET_KEY, active && showHints ? [HINT_TEXT] : undefined, {
-		placement: "belowEditor",
-	});
+export function updateStatusBar(ctx: ExtensionContext | undefined, counts: StatusCounts): boolean {
+	if (!ctx) return true;
+	try {
+		if (!ctx.hasUI) return true;
+		ctx.ui.setStatus(STATUS_KEY, formatStatusText(counts));
+		return true;
+	} catch (err) {
+		if (isStaleContextError(err)) return false;
+		throw err;
+	}
+}
+
+export function setForegroundHint(ctx: ExtensionContext | undefined, active: boolean, showHints: boolean): boolean {
+	if (!ctx) return true;
+	try {
+		if (!ctx.hasUI) return true;
+		ctx.ui.setWidget(HINT_WIDGET_KEY, active && showHints ? [HINT_TEXT] : undefined, {
+			placement: "belowEditor",
+		});
+		return true;
+	} catch (err) {
+		if (isStaleContextError(err)) return false;
+		throw err;
+	}
 }
 
 function messageContentToText(content: string | readonly { type: string; text?: string }[]): string {

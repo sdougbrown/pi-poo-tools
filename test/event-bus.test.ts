@@ -349,6 +349,39 @@ describe("EventBus settling deferral and failure requeue", () => {
 		);
 		assert.equal(bus.getUnattendedWakeCount(), 1);
 	});
+
+	it("returns false and keeps items queued when sink.isIdle() or sink.isSettling() throws", () => {
+		const fake = createFakeSink({ idle: true });
+		const staleError = new Error("This extension ctx is stale after session replacement or reload.");
+		let throwIdle = true;
+		let throwSettling = false;
+		const bus = new EventBus(makeConfig(), {
+			isIdle: () => {
+				if (throwIdle) throw staleError;
+				return fake.sink.isIdle();
+			},
+			isSettling: () => {
+				if (throwSettling) throw staleError;
+				return fake.sink.isSettling?.() ?? false;
+			},
+			sendMessage: (content, options) => fake.sink.sendMessage(content, options),
+		});
+
+		bus.enqueueJob(makeJobPayload("j1"));
+		assert.equal(fake.sent.length, 0);
+		assert.equal(bus.pendingCount(), 1);
+
+		throwIdle = false;
+		throwSettling = true;
+		assert.equal(bus.flush(), false);
+		assert.equal(fake.sent.length, 0);
+		assert.equal(bus.pendingCount(), 1);
+
+		throwSettling = false;
+		assert.equal(bus.flush(), true);
+		assert.equal(fake.sent.length, 1);
+		assert.equal(bus.pendingCount(), 0);
+	});
 });
 
 describe("EventBus per-feed backlog caps", () => {
