@@ -8,6 +8,7 @@ export const DEFAULT_MAX_RUNNING = 64;
 export const DEFAULT_SLEEP_THRESHOLD_S = 15;
 export const DEFAULT_MAX_UNATTENDED_WAKES = 0;
 export const DEFAULT_ON_IDLE: OnIdleMode = "wake";
+export const MAX_TIMEOUT_MS = 2_147_483_647; // 2^31 - 1 ms (~24.85 days), Node setTimeout ceiling.
 
 export const TAIL_MAX_BYTES = 4096;
 export const TAIL_MAX_LINES = 40;
@@ -51,14 +52,18 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function parseNonNegativeInt(raw: string | undefined, fallback: number): number {
 	if (raw === undefined || raw.trim() === "") return fallback;
 	const parsed = Number(raw);
-	if (!Number.isFinite(parsed) || parsed < 0 || !Number.isInteger(parsed)) return fallback;
+	if (!Number.isSafeInteger(parsed) || parsed < 0) return fallback;
 	return parsed;
+}
+
+function parseTimeoutMs(raw: string | undefined, fallback: number): number {
+	return Math.min(parseNonNegativeInt(raw, fallback), MAX_TIMEOUT_MS);
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
 	if (raw === undefined || raw.trim() === "") return fallback;
 	const parsed = Number(raw);
-	if (!Number.isInteger(parsed) || parsed < 1) return fallback;
+	if (!Number.isSafeInteger(parsed) || parsed < 1) return fallback;
 	return parsed;
 }
 
@@ -77,11 +82,11 @@ function parseOnIdle(raw: unknown, fallback: OnIdleMode): OnIdleMode {
 }
 
 function isNonNegativeInt(value: unknown): value is number {
-	return typeof value === "number" && Number.isInteger(value) && value >= 0;
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 function isPositiveInt(value: unknown): value is number {
-	return typeof value === "number" && Number.isInteger(value) && value >= 1;
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
 }
 
 export function defaultConfig(): PooToolsConfig {
@@ -102,9 +107,9 @@ export function defaultConfig(): PooToolsConfig {
 export function parsePooToolsSettings(raw: unknown): PooToolsSettings {
 	if (!isPlainObject(raw)) return {};
 	const parsed: PooToolsSettings = {};
-	if (isNonNegativeInt(raw.autoBgMs)) parsed.autoBgMs = raw.autoBgMs;
-	if (isNonNegativeInt(raw.jobTimeoutMs)) parsed.jobTimeoutMs = raw.jobTimeoutMs;
-	if (isNonNegativeInt(raw.maxJobTimeoutMs)) parsed.maxJobTimeoutMs = raw.maxJobTimeoutMs;
+	if (isNonNegativeInt(raw.autoBgMs)) parsed.autoBgMs = Math.min(raw.autoBgMs, MAX_TIMEOUT_MS);
+	if (isNonNegativeInt(raw.jobTimeoutMs)) parsed.jobTimeoutMs = Math.min(raw.jobTimeoutMs, MAX_TIMEOUT_MS);
+	if (isNonNegativeInt(raw.maxJobTimeoutMs)) parsed.maxJobTimeoutMs = Math.min(raw.maxJobTimeoutMs, MAX_TIMEOUT_MS);
 	if (isPositiveInt(raw.maxRunning)) parsed.maxRunning = raw.maxRunning;
 	if (isPositiveInt(raw.maxFeeds)) parsed.maxFeeds = raw.maxFeeds;
 	if (isNonNegativeInt(raw.sleepThresholdS)) parsed.sleepThresholdS = raw.sleepThresholdS;
@@ -125,9 +130,9 @@ export function loadConfig(
 ): PooToolsConfig {
 	const base = { ...defaultConfig(), ...parsePooToolsSettings(settings) };
 	return {
-		autoBgMs: parseNonNegativeInt(env.PI_POO_AUTO_BG_MS, base.autoBgMs),
-		jobTimeoutMs: parseNonNegativeInt(env.PI_POO_JOB_TIMEOUT_MS, base.jobTimeoutMs),
-		maxJobTimeoutMs: parseNonNegativeInt(env.PI_POO_MAX_JOB_TIMEOUT_MS, base.maxJobTimeoutMs),
+		autoBgMs: parseTimeoutMs(env.PI_POO_AUTO_BG_MS, base.autoBgMs),
+		jobTimeoutMs: parseTimeoutMs(env.PI_POO_JOB_TIMEOUT_MS, base.jobTimeoutMs),
+		maxJobTimeoutMs: parseTimeoutMs(env.PI_POO_MAX_JOB_TIMEOUT_MS, base.maxJobTimeoutMs),
 		maxRunning: parsePositiveInt(env.PI_POO_MAX_RUNNING, base.maxRunning),
 		maxFeeds: parsePositiveInt(env.PI_POO_MAX_FEEDS, base.maxFeeds),
 		sleepThresholdS: parseNonNegativeInt(env.PI_POO_SLEEP_THRESHOLD_S, base.sleepThresholdS),
@@ -155,6 +160,7 @@ export interface SpawnedProcess {
 	onClose?(cb: (code: number | null, signal: NodeJS.Signals | null) => void): void;
 	onError(cb: (err: Error) => void): void;
 	kill(signal?: NodeJS.Signals): boolean;
+	unref?(): void;
 }
 
 export interface ProcessPort {
@@ -197,6 +203,9 @@ export function createNodeProcessPort(): ProcessPort {
 				},
 				kill(signal) {
 					return child.kill(signal);
+				},
+				unref() {
+					child.unref();
 				},
 			};
 		},

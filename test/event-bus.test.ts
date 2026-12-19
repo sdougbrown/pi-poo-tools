@@ -6,6 +6,7 @@ import {
 	EventBus,
 	TIMER_FEED_BACKLOG,
 	formatBatch,
+	parseLegacyEventContent,
 	type EventDeliveryOptions,
 	type EventDeliverySink,
 } from "../src/event-bus.ts";
@@ -608,6 +609,33 @@ describe("EventDisplayItem enrichment on details.items", () => {
 		if (jobItem.kind === "job") {
 			assert.ok(Buffer.byteLength(jobItem.body, "utf8") < huge.length);
 			assert.match(jobItem.body, /elided/);
+		}
+	});
+});
+
+describe("parseLegacyEventContent linear scanning", () => {
+	it("handles thousands of unclosed job/feed tags in linear time and still parses closed siblings", () => {
+		const input =
+			"<job>".repeat(5_000) +
+			'<feed name="alerts" from="bot"><data>{&quot;ok&quot;:true}</data>hello</feed>' +
+			"<feed>".repeat(5_000) +
+			'<job id="j9" tool="bash" outcome="completed" elapsed_ms="10"/>';
+		const started = Date.now();
+		const items = parseLegacyEventContent(input);
+		const elapsedMs = Date.now() - started;
+
+		assert.ok(elapsedMs < 500, `expected linear scan (<500ms), got ${elapsedMs}ms`);
+		assert.equal(items.length, 2);
+		assert.equal(items[0]?.kind, "feed");
+		if (items[0]?.kind === "feed") {
+			assert.equal(items[0].feedName, "alerts");
+			assert.equal(items[0].body, "hello");
+			assert.equal(items[0].data, '{"ok":true}');
+		}
+		assert.equal(items[1]?.kind, "job");
+		if (items[1]?.kind === "job") {
+			assert.equal(items[1].id, "j9");
+			assert.equal(items[1].outcome, "completed");
 		}
 	});
 });

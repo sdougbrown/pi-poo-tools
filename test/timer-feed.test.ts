@@ -156,6 +156,19 @@ describe("parseTimerSchedule", () => {
 		assert.throws(() => parseTimerSchedule(""), /required/);
 		assert.throws(() => parseTimerSchedule("every tuesday"), /neither a Go duration/);
 	});
+
+	it("rejects huge duration schedules exceeding ECMAScript Date max", () => {
+		assert.throws(() => parseTimerSchedule("9999999999999h"), /maximum representable date/);
+		assert.throws(
+			() =>
+				createTimerFeed({
+					id: "feed:timer[schedule=9999999999999h]",
+					schedule: "9999999999999h",
+					onFire: () => true,
+				}),
+			/maximum representable date/,
+		);
+	});
 });
 
 describe("TimerFeedInstance", () => {
@@ -274,5 +287,32 @@ describe("TimerFeedInstance", () => {
 		clock.advanceBy(1);
 		assert.equal(items.length, 1);
 		timer.stop();
+	});
+
+	it("swallows errors thrown by onEnd during stop() and never throws RangeError in getInspect()", () => {
+		const clock = new FakeClock(8.64e15 - 2_000);
+		const timer = createTimerFeed({
+			id: "feed:timer[schedule=1s]",
+			schedule: "1s",
+			onFire: () => true,
+			onEnd: () => {
+				throw new Error("boom in onEnd");
+			},
+			now: clock.now,
+			setTimer: clock.setTimer,
+			clearTimer: clock.clearTimer,
+		});
+
+		assert.doesNotThrow(() => timer.getInspect());
+		// Firing at 8.64e15 - 1000 schedules next = 8.64e15 (still valid).
+		clock.advanceBy(1_000);
+		assert.equal(timer.isActive, true);
+		assert.doesNotThrow(() => timer.getInspect());
+
+		// Firing at 8.64e15 pushes next past MAX_DATE_MS; timer stops cleanly and swallows onEnd error.
+		assert.doesNotThrow(() => clock.advanceBy(1_000));
+		assert.equal(timer.isActive, false);
+		assert.match(timer.getInspect().lastError ?? "", /maximum representable date/);
+		assert.match(timer.getInspect().detail ?? "", /next=none/);
 	});
 });

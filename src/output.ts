@@ -5,10 +5,12 @@ const DEFAULT_HEAD_RATIO = 1 / 3;
 
 function collapseCrFrames(line: string): string {
 	if (!line.includes("\r")) return line;
-	const parts = line.split("\r");
-	for (let i = parts.length - 1; i >= 0; i--) {
-		const part = parts[i];
-		if (part !== undefined && part.length > 0) return part;
+	let end = line.length;
+	while (end > 0) {
+		const idx = line.lastIndexOf("\r", end - 1);
+		if (idx === -1) return line.slice(0, end);
+		if (idx + 1 < end) return line.slice(idx + 1, end);
+		end = idx;
 	}
 	return "";
 }

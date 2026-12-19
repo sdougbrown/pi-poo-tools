@@ -73,11 +73,19 @@ describe("stripProgressNoise", () => {
 
 	it("leaves trailing bare CR from wiping out line content", () => {
 		assert.equal(stripProgressNoise("step 1\rstep 2\r\nfinal\r"), "step 2\r\nfinal");
+		assert.equal(stripProgressNoise("step 1\rstep 2\r\r"), "step 2");
+		assert.equal(stripProgressNoise("\r\r"), "");
+		assert.equal(stripProgressNoise("\rhello"), "hello");
 	});
 
 	it("returns text without CR unchanged", () => {
 		const input = "alpha\nbeta\ngamma";
 		assert.equal(stripProgressNoise(input), input);
+	});
+
+	it("collapses large CR-heavy lines without error", () => {
+		const input = `${"p\r".repeat(100_000)}done`;
+		assert.equal(stripProgressNoise(input), "done");
 	});
 });
 

@@ -557,4 +557,67 @@ describe("createEventMessageRenderer coalesced batches and legacy fallback", () 
 		const rendered = renderCard(msg, { expanded: false, width: 80 }).lines.join("\n");
 		assert.match(rendered, /Job j4 has reached 90% of its timeout budget\./);
 	});
+
+	it("survives corrupt details.items, non-array or null content blocks, non-finite outputPad, and NaN width", () => {
+		const corruptDetails = {
+			items: [
+				{
+					kind: "job",
+					seq: 1,
+					id: 42,
+					tool: "bash",
+					outcome: "unknown_outcome",
+					elapsedMs: Number.NaN,
+					summary: 123,
+					logPath: ["bad"],
+					body: "still visible",
+				},
+				{
+					kind: "feed",
+					seq: 2,
+					id: null,
+					feedName: "alerts",
+					from: 99,
+					data: [1, 2],
+					body: "feed body",
+				},
+			],
+			count: 2,
+			jobCount: 1,
+			feedCount: 1,
+			trigger: "job",
+			delivery: "steer",
+			coalesced: true,
+			wokeIdle: false,
+			unattendedWakeCount: 0,
+			droppedCount: 0,
+		} as unknown as EventDeliveryDetails;
+
+		for (const expanded of [false, true]) {
+			const rendered = renderCard(makeMessage("", corruptDetails), {
+				expanded,
+				outputPad: Number.POSITIVE_INFINITY,
+				width: 80,
+			}).lines.join("\n");
+			assert.match(rendered, /✓ j1 · bash · 0ms/);
+			assert.match(rendered, /still visible/);
+			assert.match(rendered, /alerts/);
+			assert.match(rendered, /feed body/);
+		}
+
+		// NaN outputPad falls back to 1; NaN width returns [].
+		assert.ok(renderCard(makeMessage("", corruptDetails), { expanded: false, outputPad: Number.NaN, width: 80 }).lines.length > 0);
+		assert.deepEqual(renderCard(makeMessage("", corruptDetails), { expanded: false, width: Number.NaN }).lines, []);
+
+		// Non-array content and arrays containing null blocks must not throw.
+		for (const badContent of [null, undefined, 42, [null, { type: "text", text: 123 }, { type: "text", text: "ok block" }]]) {
+			const msg = { ...makeMessage("", undefined), content: badContent } as unknown as EventCustomMessage;
+			const rendered = renderCard(msg, { expanded: false, width: 80 }).lines.join("\n");
+			if (Array.isArray(badContent)) {
+				assert.match(rendered, /ok block/);
+			} else {
+				assert.match(rendered, /\(empty event\)/);
+			}
+		}
+	});
 });

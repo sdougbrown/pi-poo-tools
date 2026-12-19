@@ -90,6 +90,16 @@ describe("ScriptStore validation and revisions", () => {
 		assert.equal(next.ok, true);
 		assert.equal(next.record.revision, 3);
 	});
+
+	it("ignores non-string description values during importState", () => {
+		const store = new ScriptStore();
+		store.importState([
+			{ name: "s-null", engine: "bash", source: "echo 1", description: null as unknown as string, revision: 1, sha256: "", createdAt: 1, updatedAt: 1 },
+			{ name: "s-num", engine: "bash", source: "echo 2", description: 123 as unknown as string, revision: 1, sha256: "", createdAt: 1, updatedAt: 1 },
+		]);
+		assert.equal(store.inspect("s-null")?.description, undefined);
+		assert.equal(store.inspect("s-num")?.description, undefined);
+	});
 });
 
 describe("buildScriptCommand and shellQuote", () => {
@@ -115,6 +125,21 @@ describe("buildScriptCommand and shellQuote", () => {
 		assert.equal(
 			output,
 			"0=echo-args\n1=$(echo INJECTED)\n2=it's \"quoted\" `ticks` $HOME *\n3=line1\nline2\nstdin=payload-from-stdin\n",
+		);
+	});
+
+	it("adds -- after bash -c so source starting with - is not parsed as an option", () => {
+		const { command } = buildScriptCommand({
+			name: "echo OK",
+			engine: "bash",
+			source: "-x",
+			revision: 1,
+			sha256: "abc",
+		});
+		assert.ok(command.startsWith("bash -c -- "), `expected -- after -c, got: ${command}`);
+		assert.throws(
+			() => execFileSync("bash", ["-c", command], { encoding: "utf8", stdio: "pipe" }),
+			(err: { status?: number }) => err.status === 127,
 		);
 	});
 });

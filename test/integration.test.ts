@@ -1118,6 +1118,169 @@ describe("pi-poo-tools stale ctx shutdown safety", () => {
 			await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, freshCtx);
 		});
 	});
+
+	it("cancels active foreground bash on non-reload session_shutdown and never registers promoted job after shutdown", async () => {
+		await withNoUnhandledErrors(async () => {
+			const dir = makeTempDir();
+			const harness = createMockHarness(dir);
+			const fake = createFakeProcessPort();
+			const runtime = createPooRuntime(harness.pi, {
+				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+				processPort: fake.port,
+				graceMs: 20,
+				spillDir: dir,
+				feedEntries: [],
+			});
+
+			await harness.emit("session_start", { type: "session_start", reason: "startup" });
+			const fgPromise = harness.callTool("bash", { command: "long-foreground" });
+			await new Promise((r) => setImmediate(r));
+			assert.equal(runtime.activeForegroundCount(), 1);
+			const proc = fake.spawned[0]!;
+			assert.equal(proc.isAlive(), true);
+
+			// Promote right as shutdown starts to exercise the post-await runBash shuttingDown guard.
+			const shutdownPromise = harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+			runtime.promoteActiveForeground();
+			await shutdownPromise;
+			const res = await fgPromise;
+
+			assert.equal(proc.isAlive(), false, "foreground process must be cancelled on quit");
+			assert.equal(runtime.jobManager.runningCounts().bounded, 0);
+			assert.equal(res.isError, true);
+		});
+	});
+
+	it("cancels pre-registered background handle when session_shutdown races with bash startup", async () => {
+		await withNoUnhandledErrors(async () => {
+			const dir = makeTempDir();
+			const harness = createMockHarness(dir);
+			const fake = createFakeProcessPort();
+			const runtime = createPooRuntime(harness.pi, {
+				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+				processPort: fake.port,
+				graceMs: 20,
+				spillDir: dir,
+				feedEntries: [],
+			});
+
+			await harness.emit("session_start", { type: "session_start", reason: "startup" });
+			const bgPromise = harness.callTool("bash", { command: "racing-bg", background: true });
+			const shutdownPromise = harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+			await Promise.all([bgPromise, shutdownPromise]);
+
+			assert.equal(fake.spawned[0]!.isAlive(), false, "racing background process must be cancelled");
+			assert.equal(runtime.jobManager.runningCounts().bounded, 0);
+		});
+	});
+
+	it("completes teardown when UI throws a non-stale error during session_shutdown and suppresses UI throws in refreshStatus", async () => {
+		await withNoUnhandledErrors(async () => {
+			const dir = makeTempDir();
+			const harness = createMockHarness(dir);
+			const fake = createFakeProcessPort();
+			const runtime = createPooRuntime(harness.pi, {
+				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+				processPort: fake.port,
+				graceMs: 20,
+				spillDir: dir,
+				feedEntries: [],
+			});
+
+			await harness.emit("session_start", { type: "session_start", reason: "startup" });
+			await harness.callTool("bash", { command: "ui-throw-job", background: true });
+			const proc = fake.spawned[0]!;
+
+			// Throw non-stale UI errors from setStatus/setWidget during async refreshStatus and shutdown.
+			const origSetStatus = harness.ctx.ui.setStatus;
+			const origSetWidget = harness.ctx.ui.setWidget;
+			harness.ctx.ui.setStatus = () => {
+				throw new Error("boom status");
+			};
+			harness.ctx.ui.setWidget = () => {
+				throw new Error("boom widget");
+			};
+
+			// Enqueuing a feed / ending a feed triggers refreshStatus() synchronously.
+			runtime.eventBus.enqueueFeed({
+				id: "ui-err-f1",
+				feedName: "alerts",
+				timestamp: Date.now(),
+				content: "ping",
+				delivery: "followUp",
+				onIdle: "hold",
+			});
+			assert.equal(runtime.eventBus.pendingCount(), 1);
+
+			// Shutdown must not reject and must still kill the job and clear eventBus.
+			await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+			assert.equal(proc.isAlive(), false);
+			assert.equal(runtime.eventBus.pendingCount(), 0);
+
+			harness.ctx.ui.setStatus = origSetStatus;
+			harness.ctx.ui.setWidget = origSetWidget;
+		});
+	});
+
+	it("defers EventBus delivery during compaction instead of treating !isIdle() && !isStreaming as streaming", async () => {
+		const dir = makeTempDir();
+		const harness = createMockHarness(dir);
+		const fake = createFakeProcessPort();
+		const runtime = createPooRuntime(harness.pi, {
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0", PI_POO_ON_IDLE: "hold" }),
+			processPort: fake.port,
+			spillDir: dir,
+			feedEntries: [],
+		});
+
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+		try {
+			// Manual compaction: Pi reports isIdle() === false while no agent run is active.
+			await harness.emit("session_before_compact", { type: "session_before_compact", reason: "manual", willRetry: false });
+			harness.setIdle(false);
+
+			runtime.eventBus.enqueueJob({
+				id: "j-compact",
+				tool: "bash",
+				kind: "bounded",
+				outcome: "completed",
+				exitCode: 0,
+				elapsedMs: 100,
+				stdout: "done during compact",
+				stderr: "",
+			});
+			assert.equal(harness.sentMessages.length, 0, "must defer during compaction rather than steering");
+			assert.equal(runtime.eventBus.pendingCount(), 1);
+
+			// Even without session_before_compact, !isIdle() && !isStreaming defers delivery.
+			await harness.emit("session_compact", { type: "session_compact", reason: "manual", willRetry: false });
+			assert.equal(harness.sentMessages.length, 0, "must remain deferred while ctx.isIdle() is still false");
+
+			// Pi clears isCompacting right after session_compact returns -> next immediate flushes held/waking state.
+			harness.setIdle(true);
+			await new Promise((r) => setImmediate(r));
+			assert.equal(harness.sentMessages.length, 0, "onIdle: hold must NOT have been bypassed");
+			assert.equal(runtime.eventBus.heldCount(), 1);
+
+			// Now verify a real active agent turn (agent_start) DOES deliver as streaming.
+			harness.setIdle(false);
+			await harness.emit("agent_start", { type: "agent_start" });
+			runtime.eventBus.enqueueFeed({
+				id: "f-live",
+				feedName: "ci",
+				timestamp: Date.now(),
+				content: "live while streaming",
+				delivery: "followUp",
+				onIdle: "hold",
+			});
+			assert.equal(harness.sentMessages.length, 1);
+			assert.match(harness.sentMessages[0]!.content, /live while streaming/);
+			await harness.emit("agent_end", { type: "agent_end", messages: [] });
+			await harness.emit("agent_settled", { type: "agent_settled" });
+		} finally {
+			await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+		}
+	});
 });
 
 describe("settings.json integration", () => {

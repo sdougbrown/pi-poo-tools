@@ -17,6 +17,7 @@ export type JobAction = "list" | "inspect" | "cancel" | "detach";
 
 const VALID_ACTIONS = new Set<JobAction>(["list", "inspect", "cancel", "detach"]);
 const ACTIVE_FEED_STATUSES = new Set(["starting", "running", "restarting", "suspended"]);
+const MAX_TIMER_MS = 2_147_483_647;
 
 export interface PartialOutputSnapshot {
 	stdout?: string;
@@ -105,6 +106,7 @@ interface JobEntry {
 	record: JobRecord;
 	handle?: JobControlHandle;
 	claim: TerminalClaim;
+	cancelPromise?: Promise<void>;
 	warningTimer?: ReturnType<typeof setTimeout>;
 	warningFired: boolean;
 }
@@ -246,7 +248,7 @@ export class JobManager {
 		};
 
 		if (record.kind === "bounded" && timeoutMs !== undefined && timeoutMs > 0 && this.onDurationWarning) {
-			const warnDelay = Math.floor(timeoutMs * 0.9);
+			const warnDelay = Math.min(Math.floor(timeoutMs * 0.9), MAX_TIMER_MS);
 			const timer = this.setTimer(() => {
 				if (entry.warningFired || entry.record.status !== "running") return;
 				entry.warningFired = true;
@@ -275,6 +277,7 @@ export class JobManager {
 	): JobRecord | undefined {
 		const entry = this.jobs.get(id);
 		if (!entry || entry.record.status !== "running") return undefined;
+		if (patch.handle !== undefined && entry.claim !== "none") return undefined;
 		if (patch.pid !== undefined) entry.record.pid = patch.pid;
 		if (patch.logPath !== undefined) entry.record.logPath = patch.logPath;
 		if (patch.stderrPath !== undefined) entry.record.stderrPath = patch.stderrPath;
@@ -442,14 +445,30 @@ export class JobManager {
 		for (const entry of this.jobs.values()) {
 			this.clearWarningTimer(entry);
 			if (keepRunning) continue;
-			if (entry.record.status !== "running" || entry.claim !== "none") continue;
+			if (entry.record.status !== "running") continue;
+			if (entry.claim === "cancelled") {
+				if (entry.cancelPromise !== undefined) {
+					cancels.push(entry.cancelPromise.catch(() => undefined));
+				}
+				continue;
+			}
+			if (entry.claim !== "none") continue;
 			entry.claim = "closed";
 			const cancelFn = entry.handle?.cancel;
-			if (!cancelFn) continue;
+			if (!cancelFn) {
+				this.completeJob({ id: entry.record.id, outcome: "cancelled" });
+				continue;
+			}
+			const p = Promise.resolve()
+				.then(() => cancelFn("cancelled"))
+				.catch(() => undefined);
+			entry.cancelPromise = p;
 			cancels.push(
-				Promise.resolve()
-					.then(() => cancelFn("cancelled"))
-					.catch(() => undefined),
+				p.finally(() => {
+					if (entry.cancelPromise === p) {
+						entry.cancelPromise = undefined;
+					}
+				}),
 			);
 		}
 
@@ -696,14 +715,39 @@ export class JobManager {
 
 		entry.claim = "cancelled";
 		this.clearWarningTimer(entry);
+		const cancelFn = entry.handle?.cancel;
+		if (!cancelFn) {
+			this.completeJob({ id, outcome: "cancelled" });
+			return {
+				text: `The job ${id} was cancelled.`,
+				details: { action: "cancel", id, ok: true },
+			};
+		}
+		let cancelPromise: Promise<void>;
 		try {
-			await entry.handle?.cancel?.("cancelled");
+			cancelPromise = Promise.resolve(cancelFn("cancelled"));
 		} catch (err) {
+			entry.claim = "none";
 			const detail = err instanceof Error ? err.message : String(err);
 			return {
 				isError: true,
 				text: `jobs: failed to cancel ${id}: ${detail}`,
 			};
+		}
+		entry.cancelPromise = cancelPromise;
+		try {
+			await cancelPromise;
+		} catch (err) {
+			entry.claim = "none";
+			const detail = err instanceof Error ? err.message : String(err);
+			return {
+				isError: true,
+				text: `jobs: failed to cancel ${id}: ${detail}`,
+			};
+		} finally {
+			if (entry.cancelPromise === cancelPromise) {
+				entry.cancelPromise = undefined;
+			}
 		}
 		return {
 			text: `The job ${id} was cancelled.`,

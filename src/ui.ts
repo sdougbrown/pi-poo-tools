@@ -66,9 +66,10 @@ export function setForegroundHint(ctx: ExtensionContext | undefined, active: boo
 
 function messageContentToText(content: string | readonly { type: string; text?: string }[]): string {
 	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
 	const parts: string[] = [];
 	for (const block of content) {
-		if (block.type === "text" && typeof block.text === "string") {
+		if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string") {
 			parts.push(block.text);
 		}
 	}
@@ -125,7 +126,23 @@ function normalizeDisplayItem(raw: unknown, fallbackSeq: number): EventDisplayIt
 
 	if (record.kind === "job") {
 		if (typeof record.body === "string" && typeof record.tool === "string") {
-			return record as unknown as JobDisplayItem;
+			const item: JobDisplayItem = {
+				kind: "job",
+				seq,
+				id: typeof record.id === "string" ? record.id : `j${seq}`,
+				tool: record.tool,
+				outcome: isJobOutcome(record.outcome) ? record.outcome : "completed",
+				elapsedMs: typeof record.elapsedMs === "number" && Number.isFinite(record.elapsedMs) ? record.elapsedMs : 0,
+				body: record.body,
+			};
+			if ((typeof record.exitCode === "number" && Number.isFinite(record.exitCode)) || record.exitCode === null) {
+				item.exitCode = record.exitCode;
+			}
+			if (typeof record.signal === "string") item.signal = record.signal as NodeJS.Signals;
+			if (typeof record.summary === "string" && record.summary.length > 0) item.summary = record.summary;
+			if (typeof record.logPath === "string" && record.logPath.length > 0) item.logPath = record.logPath;
+			if (record.heldReason === "on_idle" || record.heldReason === "wake_limit") item.heldReason = record.heldReason;
+			return item;
 		}
 		// Legacy persisted QueueItem shape (`payload` instead of flat display fields).
 		const payload = record.payload as Record<string, unknown> | undefined;
@@ -149,10 +166,10 @@ function normalizeDisplayItem(raw: unknown, fallbackSeq: number): EventDisplayIt
 				id: typeof payload.id === "string" ? payload.id : typeof record.id === "string" ? record.id : `j${seq}`,
 				tool: typeof payload.tool === "string" ? payload.tool : "bash",
 				outcome: isJobOutcome(payload.outcome) ? payload.outcome : "completed",
-				elapsedMs: typeof payload.elapsedMs === "number" ? payload.elapsedMs : 0,
+				elapsedMs: typeof payload.elapsedMs === "number" && Number.isFinite(payload.elapsedMs) ? payload.elapsedMs : 0,
 				body,
 			};
-			if (typeof payload.exitCode === "number" || payload.exitCode === null) {
+			if ((typeof payload.exitCode === "number" && Number.isFinite(payload.exitCode)) || payload.exitCode === null) {
 				item.exitCode = payload.exitCode;
 			}
 			if (typeof payload.signal === "string") item.signal = payload.signal as NodeJS.Signals;
@@ -164,7 +181,17 @@ function normalizeDisplayItem(raw: unknown, fallbackSeq: number): EventDisplayIt
 
 	if (record.kind === "feed") {
 		if (typeof record.body === "string" && typeof record.feedName === "string") {
-			return record as unknown as FeedDisplayItem;
+			const item: FeedDisplayItem = {
+				kind: "feed",
+				seq,
+				id: typeof record.id === "string" ? record.id : record.feedName || `f${seq}`,
+				feedName: record.feedName,
+				body: record.body,
+			};
+			if (typeof record.from === "string" && record.from.length > 0) item.from = record.from;
+			if (typeof record.data === "string" && record.data.length > 0) item.data = record.data;
+			if (record.heldReason === "on_idle" || record.heldReason === "wake_limit") item.heldReason = record.heldReason;
+			return item;
 		}
 		// Legacy persisted QueueItem shape (`content` instead of parsed `body`/`data`).
 		if (typeof record.content === "string") {
@@ -212,6 +239,8 @@ function jobOutcomeMeta(outcome: JobOutcome): { icon: string; color: "success" |
 			return { icon: "✗", color: "error", label: "timed out" };
 		case "cancelled":
 			return { icon: "⊘", color: "warning", label: "cancelled" };
+		default:
+			return { icon: "✓", color: "success" };
 	}
 }
 
@@ -332,7 +361,8 @@ function renderPlainFallback(text: string, expanded: boolean, theme: Theme): str
 export function createEventMessageRenderer(): MessageRenderer<EventDeliveryDetails> {
 	return (message, options, theme) => {
 		const expanded = Boolean(options.expanded);
-		const padX = Math.max(0, options.outputPad ?? 1);
+		const rawPad = options.outputPad ?? 1;
+		const padX = Number.isFinite(rawPad) ? Math.max(0, Math.floor(rawPad)) : 1;
 		const items = resolveDisplayItems(message.details, message.content);
 
 		let lines: string[];
@@ -361,7 +391,7 @@ export function createEventMessageRenderer(): MessageRenderer<EventDeliveryDetai
 		box.addChild(new Text(lines.join("\n"), 0, 0));
 		return {
 			render(width: number): string[] {
-				if (width <= 0) return [];
+				if (!Number.isFinite(width) || width <= 0) return [];
 				return box.render(width).map((line) => (visibleWidth(line) > width ? truncateToWidth(line, width) : line));
 			},
 			invalidate(): void {

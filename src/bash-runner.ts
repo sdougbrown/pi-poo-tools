@@ -1,4 +1,5 @@
-import { closeSync, existsSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { formatOutputWithSpill, readBoundedTail } from "./output.ts";
@@ -17,8 +18,10 @@ const MAX_FORMAT_READ_BYTES = 2 * 1024 * 1024;
 const HEAD_SLICE_BYTES = 1024 * 1024;
 const TAIL_SLICE_BYTES = 1024 * 1024;
 const UPDATE_POLL_MS = 250;
+const MAX_TIMER_MS = 2_147_483_647;
 
 let runCounter = 0;
+let defaultFallbackSpillDir: string | undefined;
 
 export interface BashCompletionResult {
 	stdout: string;
@@ -94,17 +97,22 @@ export type RunBashResult =
 
 function resolveShell(preferred?: string): string {
 	if (preferred) return preferred;
-	if (process.env.SHELL && existsSync(process.env.SHELL)) return process.env.SHELL;
 	if (existsSync("/bin/bash")) return "/bin/bash";
 	return "/bin/sh";
 }
 
+function getDefaultSpillDir(): string {
+	if (defaultFallbackSpillDir === undefined) {
+		defaultFallbackSpillDir = join(tmpdir(), "pi-poo-tools", `default-${process.pid}-${randomBytes(6).toString("hex")}`);
+	}
+	return defaultFallbackSpillDir;
+}
+
 function readLogCapped(filePath: string, fallback: string): string {
-	if (!existsSync(filePath)) return fallback;
 	let fd: number | undefined;
 	try {
 		fd = openSync(filePath, "r");
-		const size = statSync(filePath).size;
+		const size = fstatSync(fd).size;
 		if (size === 0) return fallback;
 		if (size <= MAX_FORMAT_READ_BYTES) {
 			const buf = Buffer.allocUnsafe(size);
@@ -135,10 +143,12 @@ function readLogCapped(filePath: string, fallback: string): string {
 	}
 }
 
-function safeKillGroup(port: ProcessPort, pid: number, signal: NodeJS.Signals): void {
+function safeKillGroup(port: ProcessPort, pid: number, signal: NodeJS.Signals, allowPidFallback = true): void {
+	if (pid <= 0) return;
 	try {
 		port.kill(-pid, signal);
 	} catch (err) {
+		if (!allowPidFallback) return;
 		const code = (err as NodeJS.ErrnoException).code;
 		if (code === "ESRCH") {
 			// Process may not be a group leader (e.g. fake port or non-detached spawn).
@@ -151,7 +161,17 @@ function safeKillGroup(port: ProcessPort, pid: number, signal: NodeJS.Signals): 
 	}
 }
 
+function isGroupAlive(port: ProcessPort, pid: number): boolean {
+	if (pid <= 0) return false;
+	try {
+		return port.isAlive(-pid);
+	} catch {
+		return false;
+	}
+}
+
 function isGroupOrPidAlive(port: ProcessPort, pid: number): boolean {
+	if (pid <= 0) return false;
 	try {
 		if (port.isAlive(-pid)) return true;
 	} catch {
@@ -171,14 +191,36 @@ export async function runBash(options: BashRunOptions, deps?: BashRunnerDeps): P
 	const kind: JobKind = options.kind ?? "bounded";
 	const maxJobTimeoutMs = options.maxJobTimeoutMs ?? DEFAULT_MAX_JOB_TIMEOUT_MS;
 	const autoBgMs = options.autoBgMs ?? DEFAULT_AUTO_BG_MS;
-	const spillDir = options.spillDir ?? join(tmpdir(), "pi-poo-tools", "default");
-	mkdirSync(spillDir, { recursive: true });
+	const spillDir = options.spillDir ?? getDefaultSpillDir();
 
 	const seq = ++runCounter;
 	const startedAt = port.now();
 	const baseName = `bash-${startedAt}-${seq}`;
 	const logPath = join(spillDir, `${baseName}.out.log`);
 	const stderrPath = join(spillDir, `${baseName}.err.log`);
+
+	if (options.signal?.aborted) {
+		return {
+			mode: "foreground",
+			result: {
+				stdout: "",
+				stderr: "",
+				formatted: "",
+				truncated: false,
+				elidedLines: 0,
+				elidedBytes: 0,
+				exitCode: null,
+				signal: null,
+				outcome: "cancelled",
+				elapsedMs: 0,
+				logPath,
+				stderrPath,
+				pid: undefined,
+			},
+		};
+	}
+
+	mkdirSync(spillDir, { recursive: true, mode: 0o700 });
 
 	let currentTimeoutMs =
 		kind === "service"
@@ -204,7 +246,17 @@ export async function runBash(options: BashRunOptions, deps?: BashRunnerDeps): P
 
 	// File-backed stdio guarantees zero dangling pipes for detached daemons/services.
 	const outFd = openSync(logPath, "w+");
-	const errFd = openSync(stderrPath, "w+");
+	let errFd: number;
+	try {
+		errFd = openSync(stderrPath, "w+");
+	} catch (err) {
+		try {
+			closeSync(outFd);
+		} catch {
+			// ignore
+		}
+		throw err;
+	}
 	const useStdinPipe = kind !== "service" && options.input !== undefined;
 
 	let child;
@@ -296,7 +348,7 @@ export async function runBash(options: BashRunOptions, deps?: BashRunnerDeps): P
 		if (delayMs <= 0) return;
 		timeoutTimer = setTimeout(() => {
 			void handle.cancel("timed_out");
-		}, delayMs);
+		}, Math.min(delayMs, MAX_TIMER_MS));
 	};
 
 	const completion: Promise<BashCompletionResult> = exitPromise.then(({ code, signal, err }) => {
@@ -317,7 +369,8 @@ export async function runBash(options: BashRunOptions, deps?: BashRunnerDeps): P
 			stderr = stderr.length > 0 ? `${stderr}\n${err.message}` : err.message;
 		}
 
-		const formattedResult = formatOutputWithSpill(stdout, stderr, logPath, {
+		const spillPath = stdout.length === 0 && stderr.length > 0 ? stderrPath : logPath;
+		const formattedResult = formatOutputWithSpill(stdout, stderr, spillPath, {
 			maxLines: options.maxLines,
 			maxBytes: options.maxBytes,
 		});
@@ -369,7 +422,7 @@ export async function runBash(options: BashRunOptions, deps?: BashRunnerDeps): P
 			if (isBackground) {
 				return { promoted: false, alreadyBackground: true, timeoutMs: currentTimeoutMs };
 			}
-			if (settled) {
+			if (settled || cancelPromise !== undefined) {
 				return { promoted: false, alreadyBackground: false, timeoutMs: currentTimeoutMs };
 			}
 			isBackground = true;
@@ -414,8 +467,13 @@ export async function runBash(options: BashRunOptions, deps?: BashRunnerDeps): P
 					}),
 				]);
 				if (graceTimer !== undefined) clearTimeout(graceTimer);
-				if (!exitedInGrace && !settled && isGroupOrPidAlive(port, pid)) {
-					safeKillGroup(port, pid, "SIGKILL");
+				if (!detached) {
+					if (!exitedInGrace && !settled && isGroupOrPidAlive(port, pid)) {
+						safeKillGroup(port, pid, "SIGKILL");
+					} else if (exitedInGrace && isGroupAlive(port, pid)) {
+						// Leader exited in graceMs, but process-group grandchildren may still be alive.
+						safeKillGroup(port, pid, "SIGKILL", false);
+					}
 				}
 				await completion;
 			})();
@@ -428,11 +486,15 @@ export async function runBash(options: BashRunOptions, deps?: BashRunnerDeps): P
 			if (settled) {
 				return { ok: false, error: "Job has already ended." };
 			}
+			if (cancelPromise !== undefined) {
+				return { ok: false, error: "Job is already stopping." };
+			}
 			if (detached) {
 				return { ok: false, error: "Job is already detached." };
 			}
 			detached = true;
 			clearTimers();
+			(child as { unref?: () => void }).unref?.();
 			return { ok: true, pid: child.pid };
 		},
 	};
@@ -479,13 +541,13 @@ export async function runBash(options: BashRunOptions, deps?: BashRunnerDeps): P
 
 	if (autoBgMs > 0) {
 		autoBgTimer = setTimeout(() => {
-			if (settled || isBackground) return;
+			if (settled || isBackground || cancelPromise !== undefined) return;
 			autoPromoted = true;
 			const res = handle.promoteToBackground();
 			if (res.promoted) {
 				options.onAutoPromote?.(handle);
 			}
-		}, autoBgMs);
+		}, Math.min(autoBgMs, MAX_TIMER_MS));
 	}
 
 	return modePromise;

@@ -221,15 +221,74 @@ function parseJobOutcome(raw: string | undefined): JobOutcome {
 	return "completed";
 }
 
+function isWordCharCode(code: number): boolean {
+	return (
+		(code >= 48 && code <= 57) || // 0-9
+		(code >= 65 && code <= 90) || // A-Z
+		(code >= 97 && code <= 122) || // a-z
+		code === 95 // _
+	);
+}
+
 /** Parse older persisted `<job>` / `<feed>` XML message content into display items when `details.items` is absent. */
 export function parseLegacyEventContent(rawContent: string): EventDisplayItem[] {
 	const items: EventDisplayItem[] = [];
-	const re = /<(job|feed)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1>)/g;
+	const missingClose = { job: false, feed: false };
 	let seq = 0;
-	for (const match of rawContent.matchAll(re)) {
-		const tag = match[1];
-		const rawAttrs = match[2] ?? "";
-		const rawInner = match[3] ?? "";
+	let pos = 0;
+
+	let nextJobIdx = rawContent.indexOf("<job", 0);
+	let nextFeedIdx = rawContent.indexOf("<feed", 0);
+
+	while (pos < rawContent.length) {
+		if (nextJobIdx !== -1 && nextJobIdx < pos) {
+			nextJobIdx = rawContent.indexOf("<job", pos);
+		}
+		if (nextFeedIdx !== -1 && nextFeedIdx < pos) {
+			nextFeedIdx = rawContent.indexOf("<feed", pos);
+		}
+		let tagStart: number;
+		let tag: "job" | "feed";
+		if (nextJobIdx === -1 && nextFeedIdx === -1) break;
+		if (nextJobIdx !== -1 && (nextFeedIdx === -1 || nextJobIdx < nextFeedIdx)) {
+			tagStart = nextJobIdx;
+			tag = "job";
+		} else {
+			tagStart = nextFeedIdx;
+			tag = "feed";
+		}
+
+		const nameEnd = tagStart + tag.length + 1;
+		if (nameEnd < rawContent.length && isWordCharCode(rawContent.charCodeAt(nameEnd))) {
+			pos = tagStart + 1;
+			continue;
+		}
+
+		const openEnd = rawContent.indexOf(">", nameEnd);
+		if (openEnd === -1) break;
+
+		let rawAttrs: string;
+		let rawInner: string;
+		if (rawContent.charCodeAt(openEnd - 1) === 47 /* '/' */) {
+			rawAttrs = rawContent.slice(nameEnd, openEnd - 1);
+			rawInner = "";
+			pos = openEnd + 1;
+		} else if (missingClose[tag]) {
+			pos = openEnd + 1;
+			continue;
+		} else {
+			const closeTag = `</${tag}>`;
+			const closeIdx = rawContent.indexOf(closeTag, openEnd + 1);
+			if (closeIdx === -1) {
+				missingClose[tag] = true;
+				pos = openEnd + 1;
+				continue;
+			}
+			rawAttrs = rawContent.slice(nameEnd, openEnd);
+			rawInner = rawContent.slice(openEnd + 1, closeIdx);
+			pos = closeIdx + closeTag.length;
+		}
+
 		const attrs = parseXmlAttrs(rawAttrs);
 		seq++;
 
@@ -256,11 +315,14 @@ export function parseLegacyEventContent(rawContent: string): EventDisplayItem[] 
 
 		let data: string | undefined;
 		let humanRaw = rawInner;
-		const dataMatch = /<data>([\s\S]*?)<\/data>/.exec(rawInner);
-		if (dataMatch && dataMatch[1] !== undefined) {
-			const unescapedData = unescapeXml(dataMatch[1]).trim();
-			if (unescapedData.length > 0) data = unescapedData;
-			humanRaw = rawInner.slice(0, dataMatch.index) + rawInner.slice(dataMatch.index + dataMatch[0].length);
+		const dataStart = rawInner.indexOf("<data>");
+		if (dataStart !== -1) {
+			const dataEnd = rawInner.indexOf("</data>", dataStart + 6);
+			if (dataEnd !== -1) {
+				const unescapedData = unescapeXml(rawInner.slice(dataStart + 6, dataEnd)).trim();
+				if (unescapedData.length > 0) data = unescapedData;
+				humanRaw = rawInner.slice(0, dataStart) + rawInner.slice(dataEnd + 7);
+			}
 		}
 		const item: FeedDisplayItem = {
 			kind: "feed",

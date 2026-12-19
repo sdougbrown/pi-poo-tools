@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -16,9 +16,13 @@ function createFakePort(opts?: {
 	pid?: number;
 	ignoreSigint?: boolean;
 	startTime?: number;
+	groupStaysAliveOnExit?: boolean;
+	onSpawn?: (cmd: string, args: string[]) => void;
+	onUnref?: () => void;
 }) {
 	const pid = opts?.pid ?? 4242;
 	let alive = true;
+	let groupAlive = true;
 	let currentTime = opts?.startTime ?? 1_000;
 	const kills: FakeCall[] = [];
 	const stdout = new PassThrough();
@@ -29,10 +33,11 @@ function createFakePort(opts?: {
 	const emitExit = (code: number | null, signal: NodeJS.Signals | null) => {
 		if (!alive) return;
 		alive = false;
+		if (!opts?.groupStaysAliveOnExit) groupAlive = false;
 		exitCb?.(code, signal);
 	};
 
-	const proc: SpawnedProcess = {
+	const proc: SpawnedProcess & { unref?: () => void } = {
 		pid,
 		stdout,
 		stderr,
@@ -42,6 +47,9 @@ function createFakePort(opts?: {
 		},
 		onError(cb) {
 			errorCb = cb;
+		},
+		unref() {
+			opts?.onUnref?.();
 		},
 		kill(signal = "SIGTERM") {
 			kills.push({ pid, signal });
@@ -53,13 +61,27 @@ function createFakePort(opts?: {
 	};
 
 	const port: ProcessPort = {
-		spawn() {
+		spawn(command, args) {
+			opts?.onSpawn?.(command, args);
 			return proc;
 		},
 		kill(targetPid, signal) {
 			kills.push({ pid: targetPid, signal });
-			const matches = targetPid === pid || targetPid === -pid;
-			if (!matches || !alive) {
+			if (targetPid === -pid) {
+				if (!groupAlive) {
+					const err = new Error("ESRCH") as NodeJS.ErrnoException;
+					err.code = "ESRCH";
+					throw err;
+				}
+				if (signal === "SIGKILL") {
+					groupAlive = false;
+					emitExit(null, signal);
+				} else if (signal === "SIGINT" && !opts?.ignoreSigint) {
+					emitExit(null, signal);
+				}
+				return;
+			}
+			if (targetPid !== pid || !alive) {
 				const err = new Error("ESRCH") as NodeJS.ErrnoException;
 				err.code = "ESRCH";
 				throw err;
@@ -69,7 +91,8 @@ function createFakePort(opts?: {
 			}
 		},
 		isAlive(targetPid) {
-			return alive && (targetPid === pid || targetPid === -pid);
+			if (targetPid === -pid) return groupAlive;
+			return alive && targetPid === pid;
 		},
 		now() {
 			return currentTime;
@@ -270,6 +293,231 @@ describe("runBash (fake ProcessPort)", () => {
 		assert.equal(serviceFake.kills.length, 0);
 		serviceFake.emitExit(0, null);
 		await service.handle.completion;
+	});
+
+	it("rejects detach during cancel grace window and calls child.unref() on valid detach", async () => {
+		let unrefCount = 0;
+		const stoppingFake = createFakePort({ pid: 901, ignoreSigint: true });
+		const stopping = await runBash(
+			{
+				command: "service-stopping",
+				cwd: process.cwd(),
+				kind: "service",
+				timeoutMs: 0,
+				spillDir: makeSpillDir(),
+			},
+			{ port: stoppingFake.port, graceMs: 40 },
+		);
+		assert.equal(stopping.mode, "background");
+		const cancelP = stopping.handle.cancel("timed_out");
+		const detachDuringCancel = stopping.handle.detach();
+		assert.deepEqual(detachDuringCancel, { ok: false, error: "Job is already stopping." });
+		await cancelP;
+		const done = await stopping.handle.completion;
+		assert.equal(done.outcome, "timed_out");
+
+		const detachFake = createFakePort({
+			pid: 902,
+			onUnref() {
+				unrefCount++;
+			},
+		});
+		const live = await runBash(
+			{
+				command: "service-live",
+				cwd: process.cwd(),
+				kind: "service",
+				timeoutMs: 0,
+				spillDir: makeSpillDir(),
+			},
+			{ port: detachFake.port },
+		);
+		assert.equal(live.mode, "background");
+		assert.deepEqual(live.handle.detach(), { ok: true, pid: 902 });
+		assert.equal(unrefCount, 1);
+		detachFake.emitExit(0, null);
+		await live.handle.completion;
+	});
+
+	it("prefers /bin/bash over non-POSIX $SHELL", async () => {
+		const prevShell = process.env.SHELL;
+		process.env.SHELL = "/usr/bin/fish";
+		let spawnedCmd = "";
+		try {
+			const fake = createFakePort({
+				onSpawn(cmd) {
+					spawnedCmd = cmd;
+				},
+			});
+			const run = await runBash(
+				{
+					command: "echo ok",
+					cwd: process.cwd(),
+					background: true,
+					timeoutMs: 0,
+					spillDir: makeSpillDir(),
+				},
+				{ port: fake.port },
+			);
+			assert.equal(run.mode, "background");
+			assert.ok(spawnedCmd === "/bin/bash" || spawnedCmd === "/bin/sh", `unexpected shell: ${spawnedCmd}`);
+			assert.notEqual(spawnedCmd, "/usr/bin/fish");
+			fake.emitExit(0, null);
+			await run.handle.completion;
+		} finally {
+			if (prevShell === undefined) delete process.env.SHELL;
+			else process.env.SHELL = prevShell;
+		}
+	});
+
+	it("short-circuits before spawning when AbortSignal is already aborted", async () => {
+		let spawnCount = 0;
+		const fake = createFakePort({
+			onSpawn() {
+				spawnCount++;
+			},
+		});
+		const abort = new AbortController();
+		abort.abort();
+		const run = await runBash(
+			{
+				command: "should-not-run",
+				cwd: process.cwd(),
+				signal: abort.signal,
+				autoBgMs: 5,
+				spillDir: makeSpillDir(),
+			},
+			{ port: fake.port },
+		);
+		assert.equal(spawnCount, 0);
+		assert.equal(run.mode, "foreground");
+		assert.equal(run.result.outcome, "cancelled");
+		assert.equal(run.result.pid, undefined);
+	});
+
+	it("escalates SIGKILL to process group when leader exits during graceMs but grandchildren survive", async () => {
+		const fake = createFakePort({ pid: 650, ignoreSigint: false, groupStaysAliveOnExit: true });
+		const run = await runBash(
+			{
+				command: "leader-exits-fast",
+				cwd: process.cwd(),
+				background: true,
+				timeoutMs: 0,
+				spillDir: makeSpillDir(),
+			},
+			{ port: fake.port, graceMs: 25 },
+		);
+		assert.equal(run.mode, "background");
+		await run.handle.cancel("cancelled");
+		assert.deepEqual(fake.kills, [
+			{ pid: -650, signal: "SIGINT" },
+			{ pid: -650, signal: "SIGKILL" },
+		]);
+		await run.handle.completion;
+	});
+
+	it("does not send signals when pid <= 0", async () => {
+		const fake = createFakePort({ pid: 0 });
+		const run = await runBash(
+			{
+				command: "zero-pid",
+				cwd: process.cwd(),
+				background: true,
+				timeoutMs: 0,
+				spillDir: makeSpillDir(),
+			},
+			{ port: fake.port, graceMs: 20 },
+		);
+		assert.equal(run.mode, "background");
+		const cancelP = run.handle.cancel("cancelled");
+		setTimeout(() => fake.emitExit(null, "SIGKILL"), 30);
+		await cancelP;
+		assert.deepEqual(fake.kills, []);
+	});
+
+	it("rejects promoteToBackground once cancel has started", async () => {
+		const fake = createFakePort({ pid: 700, ignoreSigint: true });
+		let captured: RunningBashHandle | undefined;
+		const runPromise = runBash(
+			{
+				command: "cancelling-fg",
+				cwd: process.cwd(),
+				timeoutMs: 0,
+				autoBgMs: 0,
+				spillDir: makeSpillDir(),
+			},
+			{
+				port: fake.port,
+				graceMs: 30,
+				registerActiveForeground(handle) {
+					captured = handle;
+					return () => {};
+				},
+			},
+		);
+		assert.ok(captured !== undefined);
+		const cancelP = captured.cancel("cancelled");
+		assert.deepEqual(captured.promoteToBackground(), {
+			promoted: false,
+			alreadyBackground: false,
+			timeoutMs: 0,
+		});
+		await cancelP;
+		const run = await runPromise;
+		assert.equal(run.mode, "foreground");
+		assert.equal(run.result.outcome, "cancelled");
+	});
+
+	it("clamps timeoutMs and autoBgMs above 32-bit setTimeout limit", async () => {
+		const fake = createFakePort({ pid: 710 });
+		let autoPromoted = false;
+		const runPromise = runBash(
+			{
+				command: "huge-timers",
+				cwd: process.cwd(),
+				timeoutMs: 3_000_000_000,
+				maxJobTimeoutMs: 3_000_000_000,
+				autoBgMs: 3_000_000_000,
+				spillDir: makeSpillDir(),
+				onAutoPromote() {
+					autoPromoted = true;
+				},
+			},
+			{ port: fake.port, graceMs: 10 },
+		);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(autoPromoted, false);
+		assert.equal(fake.kills.length, 0);
+		fake.emitExit(0, null);
+		const run = await runPromise;
+		assert.equal(run.mode, "foreground");
+		assert.equal(run.result.outcome, "completed");
+	});
+
+	it("creates spillDir with 0700 mode and points stderr-only truncated output at stderrPath", async () => {
+		const base = makeSpillDir();
+		const nested = join(base, "private-spill");
+		const fake = createFakePort({ pid: 720 });
+		const runPromise = runBash(
+			{
+				command: "stderr-only",
+				cwd: process.cwd(),
+				timeoutMs: 0,
+				autoBgMs: 0,
+				maxLines: 5,
+				spillDir: nested,
+			},
+			{ port: fake.port },
+		);
+		const mode = statSync(nested).mode & 0o777;
+		assert.equal(mode, 0o700);
+		fake.stderr.write(Array.from({ length: 20 }, (_, i) => `err-${i}`).join("\n"));
+		fake.emitExit(1, null);
+		const run = await runPromise;
+		assert.equal(run.mode, "foreground");
+		assert.equal(run.result.truncated, true);
+		assert.ok(run.result.formatted.includes(`Full output saved to: ${run.result.stderrPath}`));
+		assert.ok(!run.result.formatted.includes(`Full output saved to: ${run.result.logPath}`));
 	});
 });
 

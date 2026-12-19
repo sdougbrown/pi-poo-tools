@@ -20,6 +20,8 @@ interface Token {
 	end: number;
 	/** True when token contains `$(...)` or backticks (outside single quotes). */
 	hasCmdSub: boolean;
+	/** True when token contains unquoted/double-quoted `$VAR`, `${VAR}`, or special parameter expansion. */
+	hasVarExpansion: boolean;
 	/** True when token contains unquoted glob metacharacters (`*`, `?`, `[`). */
 	hasGlob: boolean;
 	/** True when token had any quotes or backslash escapes. */
@@ -29,6 +31,11 @@ interface Token {
 const COMPOUND_KEYWORDS = new Set(["for", "while", "until", "if", "case", "select", "{", "}", "[[", "((", "function"]);
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const DURATION_PART_RE = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)?$/;
+const VAR_EXPANSION_START_RE = /[A-Za-z_0-9@*#?$!{-]/;
+
+function isVarExpansionStart(next: string | undefined): boolean {
+	return next !== undefined && VAR_EXPANSION_START_RE.test(next);
+}
 
 function isRedirectPrefix(word: string): boolean {
 	return /^\d*$/.test(word) || word === "&";
@@ -47,7 +54,7 @@ function tokenize(input: string): { tokens: Token[]; unclosed: boolean } {
 			continue;
 		}
 		if (ch === "\n") {
-			tokens.push({ kind: "newline", value: "\n", start: i, end: i + 1, hasCmdSub: false, hasGlob: false, quoted: false });
+			tokens.push({ kind: "newline", value: "\n", start: i, end: i + 1, hasCmdSub: false, hasVarExpansion: false, hasGlob: false, quoted: false });
 			i++;
 			continue;
 		}
@@ -66,27 +73,27 @@ function tokenize(input: string): { tokens: Token[]; unclosed: boolean } {
 		const two = input.slice(i, i + 2);
 		const three = input.slice(i, i + 3);
 		if (three === "<<<" || three === "&>>") {
-			tokens.push({ kind: "redir", value: three, start: i, end: i + 3, hasCmdSub: false, hasGlob: false, quoted: false });
+			tokens.push({ kind: "redir", value: three, start: i, end: i + 3, hasCmdSub: false, hasVarExpansion: false, hasGlob: false, quoted: false });
 			i += 3;
 			continue;
 		}
 		if (two === "&&" || two === "||" || two === "|&" || two === ";;") {
-			tokens.push({ kind: "op", value: two, start: i, end: i + 2, hasCmdSub: false, hasGlob: false, quoted: false });
+			tokens.push({ kind: "op", value: two, start: i, end: i + 2, hasCmdSub: false, hasVarExpansion: false, hasGlob: false, quoted: false });
 			i += 2;
 			continue;
 		}
 		if (two === ">>" || two === ">|" || two === "<>" || two === "<<" || two === ">&" || two === "<&" || two === "&>") {
-			tokens.push({ kind: "redir", value: two, start: i, end: i + 2, hasCmdSub: false, hasGlob: false, quoted: false });
+			tokens.push({ kind: "redir", value: two, start: i, end: i + 2, hasCmdSub: false, hasVarExpansion: false, hasGlob: false, quoted: false });
 			i += 2;
 			continue;
 		}
 		if (ch === ";" || ch === "|" || ch === "&" || ch === "(" || ch === ")") {
-			tokens.push({ kind: "op", value: ch, start: i, end: i + 1, hasCmdSub: false, hasGlob: false, quoted: false });
+			tokens.push({ kind: "op", value: ch, start: i, end: i + 1, hasCmdSub: false, hasVarExpansion: false, hasGlob: false, quoted: false });
 			i++;
 			continue;
 		}
 		if (ch === ">" || ch === "<") {
-			tokens.push({ kind: "redir", value: ch, start: i, end: i + 1, hasCmdSub: false, hasGlob: false, quoted: false });
+			tokens.push({ kind: "redir", value: ch, start: i, end: i + 1, hasCmdSub: false, hasVarExpansion: false, hasGlob: false, quoted: false });
 			i++;
 			continue;
 		}
@@ -95,6 +102,7 @@ function tokenize(input: string): { tokens: Token[]; unclosed: boolean } {
 		const start = i;
 		let value = "";
 		let hasCmdSub = false;
+		let hasVarExpansion = false;
 		let hasGlob = false;
 		let quoted = false;
 
@@ -152,6 +160,8 @@ function tokenize(input: string): { tokens: Token[]; unclosed: boolean } {
 						hasCmdSub = true;
 					} else if (dc === "`") {
 						hasCmdSub = true;
+					} else if (dc === "$" && isVarExpansionStart(input[i + 1])) {
+						hasVarExpansion = true;
 					}
 					value += dc;
 					i++;
@@ -187,6 +197,26 @@ function tokenize(input: string): { tokens: Token[]; unclosed: boolean } {
 						value += input.slice(i + 1, close + 1);
 						i = close + 1;
 						continue;
+					} else if (sc === '"') {
+						i++;
+						while (i < n && input[i] !== '"') {
+							const dc = input[i]!;
+							value += dc;
+							if (dc === "\\" && i + 1 < n) {
+								value += input[i + 1]!;
+								i += 2;
+								continue;
+							}
+							i++;
+						}
+						if (i < n) {
+							value += '"';
+							i++;
+						} else {
+							unclosed = true;
+							break;
+						}
+						continue;
 					} else if (sc === "(") {
 						depth++;
 					} else if (sc === ")") {
@@ -221,6 +251,9 @@ function tokenize(input: string): { tokens: Token[]; unclosed: boolean } {
 				}
 				continue;
 			}
+			if (c === "$" && isVarExpansionStart(input[i + 1])) {
+				hasVarExpansion = true;
+			}
 			if (c === "*" || c === "?" || c === "[") {
 				hasGlob = true;
 			}
@@ -237,11 +270,11 @@ function tokenize(input: string): { tokens: Token[]; unclosed: boolean } {
 				op = nextTwo;
 			}
 			i += op.length;
-			tokens.push({ kind: "redir", value: value + op, start, end: i, hasCmdSub: false, hasGlob: false, quoted: false });
+			tokens.push({ kind: "redir", value: value + op, start, end: i, hasCmdSub: false, hasVarExpansion: false, hasGlob: false, quoted: false });
 			continue;
 		}
 
-		tokens.push({ kind: "word", value, start, end: i, hasCmdSub, hasGlob, quoted });
+		tokens.push({ kind: "word", value, start, end: i, hasCmdSub, hasVarExpansion, hasGlob, quoted });
 	}
 
 	return { tokens, unclosed };
@@ -428,7 +461,7 @@ export function checkSleepOrNoop(command: string, thresholdS = DEFAULT_SLEEP_THR
 			};
 		}
 		if (cmdName === "echo" || cmdName === "printf") {
-			const hasDynamic = cmdWords.some((w) => w.hasCmdSub || w.hasGlob);
+			const hasDynamic = cmdWords.some((w) => w.hasCmdSub || w.hasVarExpansion || w.hasGlob);
 			if (!hasDynamic) {
 				return {
 					blocked: true,
@@ -494,10 +527,10 @@ export function classifyBashLaunch(command: string): BashLaunchClassification {
 			const cmdWords = stripEnvAssignments(seg.words);
 			const head = cmdWords[0];
 			if (head !== undefined && !head.quoted && (head.value === "nohup" || head.value === "setsid") && cmdWords.length > 1) {
-				// Strip bare `nohup` or flag-free `setsid` so bash-runner owns detached+file-stdio directly.
+				// Strip flag-free `nohup`/`setsid` so bash-runner owns detached+file-stdio directly.
 				const nextWord = cmdWords[1]!;
-				const hasSetsidFlags = head.value === "setsid" && nextWord.value.startsWith("-");
-				if (!hasSetsidFlags) {
+				const hasFlags = nextWord.value.startsWith("-");
+				if (!hasFlags) {
 					const afterHead = innerRaw.slice(head.end).trimStart();
 					const beforeHead = innerRaw.slice(0, head.start);
 					const cleanInner = `${beforeHead}${afterHead}`.trim();

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, it } from "node:test";
+import { afterEach, describe, it, mock } from "node:test";
 import { readPiPooToolsSettings, readPooToolsSettings, resolveAgentDir, resolveConfig } from "../src/settings.ts";
 import {
 	DEFAULT_AUTO_BG_MS,
@@ -42,6 +43,24 @@ describe("resolveAgentDir", () => {
 		assert.equal(resolveAgentDir({ HOME: "/home/tester", PI_CODING_AGENT_DIR: "~/custom-pi" }), join("/home/tester", "custom-pi"));
 		assert.equal(resolveAgentDir({ HOME: "/home/tester", PI_CODING_AGENT_DIR: "/opt/pi-agent" }), "/opt/pi-agent");
 		assert.equal(resolveAgentDir({ HOME: "/home/tester", PI_CODING_AGENT_DIR: "   " }), join("/home/tester", ".pi", "agent"));
+	});
+
+	it("returns undefined and skips user settings cleanly when os.homedir() throws", () => {
+		const cwd = makeTempDir();
+		writeSettings(join(cwd, ".pi"), { pooTools: { maxFeeds: 9 } });
+
+		const homedirMock = mock.method(os, "homedir", () => {
+			throw Object.assign(new Error("no home"), { code: "ERR_SYSTEM_ERROR" });
+		});
+		try {
+			assert.equal(resolveAgentDir({}), undefined);
+			assert.equal(resolveAgentDir({ PI_CODING_AGENT_DIR: "~/custom-pi" }), undefined);
+			assert.equal(resolveAgentDir({ PI_CODING_AGENT_DIR: "/opt/pi-agent" }), "/opt/pi-agent");
+			assert.deepEqual(readPooToolsSettings({ env: {}, cwd }), { maxFeeds: 9 });
+			assert.equal(resolveConfig({ env: {}, cwd }).maxFeeds, 9);
+		} finally {
+			homedirMock.mock.restore();
+		}
 	});
 });
 

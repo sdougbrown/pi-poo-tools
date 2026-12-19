@@ -41,14 +41,14 @@ describe("checkSleepOrNoop", () => {
 	});
 
 	it("blocks standalone no-ops", () => {
-		for (const cmd of ["true", ":", "echo waiting", 'echo "still waiting"', 'printf "ok\\n"', "echo 'price: $5'", "FOO=bar echo hi"]) {
+		for (const cmd of ["true", ":", "echo waiting", 'echo "still waiting"', 'printf "ok\\n"', "echo 'price: $5'", 'echo "$ "', 'echo "\\$HOME"', "echo \\$HOME", "FOO=bar echo hi"]) {
 			const res = checkSleepOrNoop(cmd);
 			assert.equal(res.blocked, true, `expected blocked for: ${cmd}`);
 			assert.equal(res.kind, "noop", `expected noop for: ${cmd}`);
 		}
 	});
 
-	it("allows echo/printf with redirects, pipes, command substitutions, globs, or follow-up commands", () => {
+	it("allows echo/printf with redirects, pipes, command substitutions, variable expansions, globs, or follow-up commands", () => {
 		for (const cmd of [
 			"echo hi > out.txt",
 			"echo hi < in.txt",
@@ -57,6 +57,11 @@ describe("checkSleepOrNoop", () => {
 			"echo $(date)",
 			'echo "$(date)"',
 			"echo `date`",
+			'echo "$PATH"',
+			"echo $HOME",
+			'printf "%s\\n" "$VAR"',
+			'echo "$?"',
+			'echo "${FOO}"',
 			"echo *.ts",
 			"echo foo?",
 			"echo [a-z]",
@@ -134,6 +139,16 @@ describe("classifyBashLaunch", () => {
 		assert.equal(envNohup.kind, "service");
 		assert.equal(envNohup.autoDetected, true);
 		assert.equal(envNohup.command, "PORT=3000 node server.js");
+
+		const nohupDash = classifyBashLaunch("nohup -- myserver &");
+		assert.equal(nohupDash.kind, "service");
+		assert.equal(nohupDash.autoDetected, true);
+		assert.equal(nohupDash.command, "nohup -- myserver");
+
+		const quotedCmdSub = classifyBashLaunch('echo $(echo ")") &');
+		assert.equal(quotedCmdSub.kind, "background");
+		assert.equal(quotedCmdSub.autoDetected, true);
+		assert.equal(quotedCmdSub.command, 'echo $(echo ")")');
 
 		assert.equal(classifyBashLaunch("nohup npm start").kind, "foreground");
 		assert.equal(classifyBashLaunch("echo hi && nohup srv &").kind, "background");

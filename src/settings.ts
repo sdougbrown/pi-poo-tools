@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import os from "node:os";
 import { join } from "node:path";
 import { loadConfig, parsePooToolsSettings, type PooToolsConfig, type PooToolsSettings } from "./types.ts";
 
@@ -33,14 +33,26 @@ function expandTilde(path: string, home: string): string {
 	return path;
 }
 
+function safeHomedir(): string | undefined {
+	try {
+		return os.homedir() || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /** Resolve Pi's user agent config directory (`PI_CODING_AGENT_DIR` or `~/.pi/agent`). */
-export function resolveAgentDir(env: Readonly<Record<string, string | undefined>> = process.env): string {
-	const home = env.HOME || homedir();
+export function resolveAgentDir(env: Readonly<Record<string, string | undefined>> = process.env): string | undefined {
+	const home = env.HOME || safeHomedir();
 	const envDir = env.PI_CODING_AGENT_DIR;
 	if (envDir && envDir.trim().length > 0) {
-		return expandTilde(envDir.trim(), home);
+		const trimmed = envDir.trim();
+		if (trimmed === "~" || trimmed.startsWith("~/")) {
+			return home ? expandTilde(trimmed, home) : undefined;
+		}
+		return trimmed;
 	}
-	return join(home, ".pi", "agent");
+	return home ? join(home, ".pi", "agent") : undefined;
 }
 
 function readPooToolsBlockFromFile(filePath: string): PooToolsSettings {
@@ -63,7 +75,7 @@ function readPooToolsBlockFromFile(filePath: string): PooToolsSettings {
 export function readPooToolsSettings(options: ReadSettingsOptions = {}): PooToolsSettings {
 	const env = options.env ?? process.env;
 	const agentDir = options.agentDir ?? resolveAgentDir(env);
-	const userSettings = readPooToolsBlockFromFile(join(agentDir, "settings.json"));
+	const userSettings = agentDir ? readPooToolsBlockFromFile(join(agentDir, "settings.json")) : {};
 	const projectSettings = options.cwd ? readPooToolsBlockFromFile(join(options.cwd, ".pi", "settings.json")) : {};
 	return { ...userSettings, ...projectSettings };
 }

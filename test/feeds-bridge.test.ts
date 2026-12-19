@@ -1,10 +1,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import type { FeedEntry } from "@dougbots/agent-feeds-core";
+import { MAX_LINE_BYTES, type FeedEntry } from "@dougbots/agent-feeds-core";
 import { FeedsBridge } from "../src/feeds-bridge.ts";
 import type { TimerHandleLike } from "../src/timer-feed.ts";
-import type { FeedQueueItem, ProcessPort, SpawnedProcess } from "../src/types.ts";
+import { loadConfig, MAX_TIMEOUT_MS, parsePooToolsSettings, type FeedQueueItem, type ProcessPort, type SpawnedProcess } from "../src/types.ts";
 
 class FakeClock {
 	nowMs = Date.UTC(2026, 0, 1, 0, 0, 0);
@@ -633,6 +636,287 @@ describe("FeedsBridge — validation, timers, ad-hoc feeds, and cap", () => {
 			await waitFor(() => items.length === 1);
 			assert.equal(items[0]!.content, '<feed name="ad-hoc-1">from-stdin</feed>');
 			assert.equal(bridge.listActiveAndRecent().length, 1);
+		} finally {
+			await bridge.stop();
+		}
+	});
+});
+
+describe("FeedsBridge & config — review regression tests", () => {
+	it("clamps timeout settings above MAX_TIMEOUT_MS and rejects non-safe integers", () => {
+		const over = "3000000000";
+		const envCfg = loadConfig({
+			PI_POO_AUTO_BG_MS: over,
+			PI_POO_JOB_TIMEOUT_MS: over,
+			PI_POO_MAX_JOB_TIMEOUT_MS: over,
+		});
+		assert.equal(envCfg.autoBgMs, MAX_TIMEOUT_MS);
+		assert.equal(envCfg.jobTimeoutMs, MAX_TIMEOUT_MS);
+		assert.equal(envCfg.maxJobTimeoutMs, MAX_TIMEOUT_MS);
+
+		const unsafe = loadConfig({
+			PI_POO_AUTO_BG_MS: "1e100",
+			PI_POO_JOB_TIMEOUT_MS: "9007199254740993",
+		});
+		assert.equal(unsafe.autoBgMs, 120_000);
+		assert.equal(unsafe.jobTimeoutMs, 1_800_000);
+
+		const parsed = parsePooToolsSettings({
+			autoBgMs: 3_000_000_000,
+			jobTimeoutMs: Number.MAX_SAFE_INTEGER + 10,
+			maxJobTimeoutMs: 2_500_000_000,
+		});
+		assert.equal(parsed.autoBgMs, MAX_TIMEOUT_MS);
+		assert.equal(parsed.jobTimeoutMs, undefined);
+		assert.equal(parsed.maxJobTimeoutMs, MAX_TIMEOUT_MS);
+	});
+
+	it("aborts start() when stop() runs while loadManifests is pending", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-poo-feeds-race-"));
+		const marker = join(dir, "leaked");
+		const manifestPath = join(dir, "feeds.json");
+		const generatedManifest = JSON.stringify({
+			version: 1,
+			feeds: {
+				"always-on-leak": {
+					description: "Should never start after stop()",
+					command: [
+						process.execPath,
+						"-e",
+						`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran");`,
+					],
+				},
+			},
+		});
+		const wrapperScript = `setTimeout(() => process.stdout.write(${JSON.stringify(generatedManifest)}), 120);`;
+		writeFileSync(
+			manifestPath,
+			JSON.stringify({
+				version: 1,
+				feeds: {},
+				commands: [[process.execPath, "-e", wrapperScript]],
+			}),
+		);
+
+		const bridge = new FeedsBridge({ onFeedItem: () => true });
+		try {
+			const startPromise = bridge.start({ manifestPaths: [manifestPath] });
+			// Give loadManifests a tick to spawn the slow manifest command, then interrupt with stop().
+			await new Promise((r) => setTimeout(r, 20));
+			await bridge.stop();
+			await startPromise;
+
+			// Allow time for any leaked child to have run its marker write.
+			await new Promise((r) => setTimeout(r, 150));
+			assert.equal(bridge.availableConfiguredFeeds().length, 0);
+			assert.equal(bridge.list().length, 0);
+			assert.equal(existsSync(marker), false);
+		} finally {
+			await bridge.stop();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("finalizes ad-hoc feed via post-exit drain timer when onExit fires without onClose", async () => {
+		let stdoutDestroyed = false;
+		let stderrDestroyed = false;
+		let emitExit!: (code: number | null, signal?: NodeJS.Signals | null) => void;
+		const stdout = new PassThrough();
+		const stderr = new PassThrough();
+		const origStdoutDestroy = stdout.destroy.bind(stdout);
+		const origStderrDestroy = stderr.destroy.bind(stderr);
+		stdout.destroy = ((err?: Error) => {
+			stdoutDestroyed = true;
+			return origStdoutDestroy(err);
+		}) as typeof stdout.destroy;
+		stderr.destroy = ((err?: Error) => {
+			stderrDestroyed = true;
+			return origStderrDestroy(err);
+		}) as typeof stderr.destroy;
+
+		const port: ProcessPort = {
+			spawn() {
+				let exitCb: ((code: number | null, signal: NodeJS.Signals | null) => void) | undefined;
+				emitExit = (code, signal = null) => exitCb?.(code, signal);
+				return {
+					pid: 30_001,
+					stdout,
+					stderr,
+					stdin: null,
+					onExit(cb) {
+						exitCb = cb;
+					},
+					onClose() {
+						// Intentionally never fires (simulates grandchild holding stdout/stderr open).
+					},
+					onError() {
+						// unused
+					},
+					kill() {
+						return true;
+					},
+				};
+			},
+			kill() {
+				// no-op
+			},
+			isAlive: () => false,
+			now: () => Date.now(),
+		};
+
+		const bridge = new FeedsBridge({ onFeedItem: () => true, processPort: port });
+		await bridge.start({ entries: [] });
+		try {
+			const sub = bridge.subscribe({ command: "grandchild-holder" });
+			assert.equal(sub.ok, true);
+			if (!sub.ok) return;
+
+			emitExit(0);
+			assert.equal(bridge.inspect(sub.id)?.status, "running");
+
+			await waitFor(() => bridge.inspect(sub.id)?.status === "ended", 1_500);
+			assert.equal(stdoutDestroyed, true);
+			assert.equal(stderrDestroyed, true);
+			assert.equal(bridge.activeSubscribedCount(), 0);
+		} finally {
+			await bridge.stop();
+		}
+	});
+
+	it("handles ad-hoc stdout/stderr error events, oversized no-newline chunks, and split multibyte UTF-8 buffers", async () => {
+		const procs: Array<{
+			pid: number;
+			stdout: PassThrough;
+			stderr: PassThrough;
+			emitExit: (code: number | null, signal?: NodeJS.Signals | null) => void;
+		}> = [];
+		const port: ProcessPort = {
+			spawn() {
+				const stdout = new PassThrough();
+				const stderr = new PassThrough();
+				// Simulate a custom ProcessPort that ignores setEncoding and emits raw Buffer chunks.
+				stdout.setEncoding = (() => stdout) as typeof stdout.setEncoding;
+				const pid = 40_001 + procs.length;
+				let exitCb: ((code: number | null, signal: NodeJS.Signals | null) => void) | undefined;
+				const rec = {
+					pid,
+					stdout,
+					stderr,
+					emitExit: (code: number | null, signal: NodeJS.Signals | null = null) => {
+						exitCb?.(code, signal);
+					},
+				};
+				procs.push(rec);
+				return {
+					pid,
+					stdout,
+					stderr,
+					stdin: null,
+					onExit(cb) {
+						exitCb = cb;
+					},
+					onError() {
+						// unused
+					},
+					kill(signal = "SIGTERM") {
+						queueMicrotask(() => rec.emitExit(null, signal));
+						return true;
+					},
+				};
+			},
+			kill(pid, signal) {
+				const target = procs.find((p) => p.pid === Math.abs(pid));
+				if (target) {
+					queueMicrotask(() => target.emitExit(null, signal));
+				}
+			},
+			isAlive: () => false,
+			now: () => Date.now(),
+		};
+
+		const items: FeedQueueItem[] = [];
+		const bridge = new FeedsBridge({
+			onFeedItem: (item) => {
+				items.push(item);
+				return true;
+			},
+			processPort: port,
+		});
+		await bridge.start({ entries: [] });
+		try {
+			// 1. stdout error event faults cleanly without crashing.
+			const subOutErr = bridge.subscribe({ command: "stdout-err" });
+			assert.equal(subOutErr.ok, true);
+			if (!subOutErr.ok) return;
+			procs[0]!.stdout.emit("error", new Error("broken stdout"));
+			assert.equal(bridge.inspect(subOutErr.id)?.status, "faulted");
+			assert.match(bridge.inspect(subOutErr.id)?.lastError ?? "", /stdout error: broken stdout/);
+
+			// 2. stderr error event faults cleanly without crashing.
+			const subErrErr = bridge.subscribe({ command: "stderr-err" });
+			assert.equal(subErrErr.ok, true);
+			if (!subErrErr.ok) return;
+			procs[1]!.stderr.emit("error", new Error("broken stderr"));
+			assert.equal(bridge.inspect(subErrErr.id)?.status, "faulted");
+			assert.match(bridge.inspect(subErrErr.id)?.lastError ?? "", /stderr error: broken stderr/);
+
+			// 3. Oversized no-newline chunk faults immediately without throwing or retaining unbounded buffer.
+			const subHuge = bridge.subscribe({ command: "huge-line" });
+			assert.equal(subHuge.ok, true);
+			if (!subHuge.ok) return;
+			procs[2]!.stdout.emit("data", Buffer.alloc(MAX_LINE_BYTES + 1024, 0x61));
+			assert.equal(bridge.inspect(subHuge.id)?.status, "faulted");
+			assert.match(bridge.inspect(subHuge.id)?.lastError ?? "", /exceeds .* bytes/);
+
+			// 4. Split multibyte UTF-8 Buffer chunks decode cleanly without replacement characters.
+			const subUtf8 = bridge.subscribe({ command: "utf8-split" });
+			assert.equal(subUtf8.ok, true);
+			if (!subUtf8.ok) return;
+			const lineBuf = Buffer.from('{"text":"hi 🚀 ok"}\n', "utf8");
+			const rocketIdx = lineBuf.indexOf(Buffer.from("🚀", "utf8"));
+			assert.ok(rocketIdx > 0);
+			procs[3]!.stdout.emit("data", lineBuf.subarray(0, rocketIdx + 2));
+			procs[3]!.stdout.emit("data", lineBuf.subarray(rocketIdx + 2));
+			assert.equal(items.length, 1);
+			assert.equal(items[0]!.content, '<feed name="ad-hoc-4">hi 🚀 ok</feed>');
+		} finally {
+			await bridge.stop();
+		}
+	});
+
+	it("clears stale untilJob when re-subscribing to an inactive configured feed", async () => {
+		const bridge = new FeedsBridge({ onFeedItem: () => true });
+		const entry: FeedEntry = {
+			name: "watcher",
+			description: "Optional watcher",
+			command: [process.execPath, "-e", "setInterval(() => {}, 10000)"],
+			env: {},
+			restart: false,
+			onIdle: "wake",
+			maxPending: 8,
+			optional: true,
+			scope: { target: { type: "string" } },
+			source: "test",
+		};
+
+		try {
+			await bridge.start({ entries: [entry] });
+			const first = bridge.subscribe({ feed: "watcher", scope: { target: "pr-9" }, untilJob: "j1" });
+			assert.equal(first.ok, true);
+			if (!first.ok) return;
+			assert.equal(bridge.inspect(first.id)?.untilJob, "j1");
+
+			bridge.onJobEnded("j1");
+			assert.equal(bridge.inspect(first.id)?.status, "stopped");
+
+			const second = bridge.subscribe({ feed: "watcher", scope: { target: "pr-9" } });
+			assert.equal(second.ok, true);
+			if (!second.ok) return;
+			assert.equal(second.id, first.id);
+			assert.equal(bridge.inspect(second.id)?.untilJob, undefined);
+
+			bridge.onJobEnded("j1");
+			assert.equal(bridge.activeSubscribedCount(), 1);
 		} finally {
 			await bridge.stop();
 		}

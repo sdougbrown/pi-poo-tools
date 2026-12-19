@@ -590,4 +590,131 @@ describe("JobManager shutdown", () => {
 		assert.equal(mgr.getJob("j1")?.status, "running");
 		assert.equal(timers.scheduled.get(1)?.cleared, true);
 	});
+
+	it("rolls back claim when handle.cancel throws and completes jobs without cancel handle", async () => {
+		let shouldThrow = true;
+		const mgr = new JobManager({ config: makeConfig() });
+		mgr.registerJob({
+			tool: "bash",
+			kind: "bounded",
+			command: "flaky-cancel",
+			handle: {
+				cancel: async () => {
+					if (shouldThrow) throw new Error("boom");
+				},
+			},
+		});
+		mgr.registerJob({
+			tool: "bash",
+			kind: "bounded",
+			command: "no-handle",
+		});
+
+		const failedCancel = await mgr.executeAction({ action: "cancel", job: "j1" });
+		assert.equal(failedCancel.isError, true);
+		assert.match(failedCancel.text, /boom/);
+
+		// Claim rolled back so retry succeeds.
+		shouldThrow = false;
+		const retryCancel = await mgr.executeAction({ action: "cancel", job: "j1" });
+		assert.equal(retryCancel.isError, undefined);
+
+		// Missing cancel handle marks job ended/cancelled instead of wedging running.
+		const noHandleCancel = await mgr.executeAction({ action: "cancel", job: "j2" });
+		assert.equal(noHandleCancel.isError, undefined);
+		assert.equal(mgr.getJob("j2")?.status, "ended");
+		assert.equal(mgr.getJob("j2")?.outcome, "cancelled");
+	});
+
+	it("awaits in-flight cancellations in shutdown and closes handle-less jobs cleanly", async () => {
+		let finishCancel!: () => void;
+		let cancelDone = false;
+		const mgr = new JobManager({ config: makeConfig() });
+		mgr.registerJob({
+			tool: "bash",
+			kind: "bounded",
+			command: "slow-cancel",
+			handle: {
+				cancel: () =>
+					new Promise<void>((resolve) => {
+						finishCancel = () => {
+							cancelDone = true;
+							resolve();
+						};
+					}),
+			},
+		});
+		mgr.registerJob({
+			tool: "bash",
+			kind: "bounded",
+			command: "missing-handle",
+		});
+
+		const cancelP = mgr.executeAction({ action: "cancel", job: "j1" });
+		let shutdownResolved = false;
+		const shutdownP = mgr.shutdown().then(() => {
+			shutdownResolved = true;
+		});
+
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(shutdownResolved, false);
+		assert.equal(mgr.getJob("j2")?.status, "ended");
+		assert.equal(mgr.getJob("j2")?.outcome, "cancelled");
+
+		finishCancel();
+		await Promise.all([cancelP, shutdownP]);
+		assert.equal(cancelDone, true);
+		assert.equal(shutdownResolved, true);
+	});
+
+	it("refuses to attach a handle in updateJob after claim is closed or cancelled", async () => {
+		let lateCancelled = false;
+		const mgr = new JobManager({ config: makeConfig() });
+		mgr.registerJob({ tool: "bash", kind: "bounded", command: "slow-spawn" });
+		const cancelP = mgr.executeAction({ action: "cancel", job: "j1" });
+		await cancelP;
+		// Even if still running, register a second job and cancel with an async handle.
+		let release!: () => void;
+		mgr.registerJob({
+			tool: "bash",
+			kind: "bounded",
+			command: "inflight",
+			handle: {
+				cancel: () =>
+					new Promise<void>((resolve) => {
+						release = resolve;
+					}),
+			},
+		});
+		const inflightCancel = mgr.executeAction({ action: "cancel", job: "j2" });
+		const updated = mgr.updateJob("j2", {
+			handle: {
+				cancel: () => {
+					lateCancelled = true;
+				},
+			},
+		});
+		assert.equal(updated, undefined);
+		release();
+		await inflightCancel;
+		await mgr.shutdown();
+		assert.equal(lateCancelled, false);
+	});
+
+	it("clamps duration warning timer delay to 32-bit max", () => {
+		const timers = makeFakeTimers();
+		const mgr = new JobManager({
+			config: makeConfig(),
+			setTimer: timers.setTimer,
+			clearTimer: timers.clearTimer,
+			onDurationWarning: () => {},
+		});
+		mgr.registerJob({
+			tool: "bash",
+			kind: "bounded",
+			command: "very-long",
+			timeoutMs: 4_000_000_000,
+		});
+		assert.equal(timers.scheduled.get(1)?.ms, 2_147_483_647);
+	});
 });

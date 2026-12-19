@@ -1,8 +1,8 @@
 import { renderFeedElement } from "@dougbots/agent-feeds-core";
-import type { DeliveryMode, FeedInspectInfo, FeedQueueItem, FeedSummary } from "./types.ts";
+import { MAX_TIMEOUT_MS, type DeliveryMode, type FeedInspectInfo, type FeedQueueItem, type FeedSummary } from "./types.ts";
 
 const MIN_DURATION_MS = 1_000;
-const MAX_TIMEOUT_MS = 2_147_483_647; // 2^31 - 1 ms (~24.85 days), Node setTimeout limit.
+const MAX_DATE_MS = 8.64e15; // ECMAScript Date max representable timestamp.
 const CRON_MAX_YEARS = 5;
 
 const DURATION_TOKEN_RE = /([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h)/y;
@@ -206,6 +206,9 @@ export function parseTimerSchedule(expr: string, nowMs = Date.now()): TimerSched
 		if (durationMs < MIN_DURATION_MS) {
 			throw new Error(`timer schedule "${schedule}" is shorter than 1s (minimum 1000ms)`);
 		}
+		if (durationMs > MAX_DATE_MS || !Number.isFinite(nowMs + durationMs) || nowMs + durationMs > MAX_DATE_MS) {
+			throw new Error(`timer schedule "${schedule}" exceeds maximum representable date`);
+		}
 		return { kind: "interval", expr: schedule, everyMs: durationMs };
 	}
 	const fields = schedule.split(/\s+/);
@@ -221,9 +224,14 @@ export function parseTimerSchedule(expr: string, nowMs = Date.now()): TimerSched
 }
 
 function nextFireFor(schedule: TimerSchedule, afterMs: number): number {
-	return schedule.kind === "interval"
-		? afterMs + schedule.everyMs
-		: nextCronTime(schedule.cron, afterMs);
+	if (schedule.kind === "interval") {
+		const next = afterMs + schedule.everyMs;
+		if (!Number.isFinite(next) || Math.abs(next) > MAX_DATE_MS) {
+			throw new Error(`timer schedule "${schedule.expr}" exceeds maximum representable date`);
+		}
+		return next;
+	}
+	return nextCronTime(schedule.cron, afterMs);
 }
 
 export interface TimerHandleLike {
@@ -365,7 +373,11 @@ export class TimerFeedInstance {
 			this.clearTimerFn(this.timerHandle);
 			this.timerHandle = null;
 		}
-		this.onEnd?.(reason);
+		try {
+			this.onEnd?.(reason);
+		} catch {
+			// Ignore listener errors so stop() never throws during teardown.
+		}
 	}
 
 	getSummary(): FeedSummary {
@@ -387,7 +399,11 @@ export class TimerFeedInstance {
 
 	getInspect(): FeedInspectInfo {
 		const summary = this.getSummary();
-		const nextIso = this.stopped ? "none" : new Date(this.nextFireAtMs).toISOString();
+		const nextIso = this.stopped
+			? "none"
+			: Number.isFinite(this.nextFireAtMs) && Math.abs(this.nextFireAtMs) <= MAX_DATE_MS
+				? new Date(this.nextFireAtMs).toISOString()
+				: "invalid";
 		return {
 			...summary,
 			deliveries: this.deliveries,

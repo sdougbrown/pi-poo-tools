@@ -1,3 +1,4 @@
+import { StringDecoder } from "node:string_decoder";
 import {
 	discoverManifestPaths,
 	FeedRunner,
@@ -30,6 +31,7 @@ import {
 
 const STDERR_CAP_BYTES = 4096;
 const SIGKILL_ESCALATION_MS = 500;
+const POST_EXIT_DRAIN_MS = 500;
 
 export interface FeedsBridgeOptions {
 	onFeedItem: (item: FeedQueueItem) => boolean | void;
@@ -150,6 +152,7 @@ interface AdHocInstance {
 	status: "running" | "ended" | "faulted" | "stopped";
 	child: SpawnedProcess | null;
 	buffer: string;
+	bufferBytes: number;
 	stderrChunks: Buffer[];
 	stderrBytes: number;
 	deliveries: number;
@@ -158,6 +161,8 @@ interface AdHocInstance {
 	lastError?: string;
 	stopRequested: boolean;
 	escalateTimer: ReturnType<typeof setTimeout> | null;
+	postExitTimer: ReturnType<typeof setTimeout> | null;
+	armPostExitDrain: (code: number | null, signal: NodeJS.Signals | null) => void;
 	exitPromise: Promise<void>;
 	resolveExit: () => void;
 }
@@ -205,6 +210,8 @@ export class FeedsBridge implements FeedProvider {
 	private defaultEnv?: NodeJS.ProcessEnv;
 	private adHocCounter = 0;
 	private seqCounter = 0;
+	private lifecycleGen = 0;
+	private stoppingCount = 0;
 	private lastError?: string;
 
 	constructor(options: FeedsBridgeOptions) {
@@ -229,25 +236,32 @@ export class FeedsBridge implements FeedProvider {
 			if (!Number.isInteger(options.maxFeeds) || options.maxFeeds < 1) {
 				throw new RangeError(`maxFeeds must be a positive integer, got ${String(options.maxFeeds)}`);
 			}
+		}
+		const gen = ++this.lifecycleGen;
+		await this.stopInternal();
+		if (gen !== this.lifecycleGen) return;
+
+		if (options.maxFeeds !== undefined) {
 			this.maxFeeds = options.maxFeeds;
 		}
-		await this.stop();
-		this.defaultCwd = options.cwd ?? process.cwd();
+		const cwd = options.cwd ?? process.cwd();
+		this.defaultCwd = cwd;
 		this.defaultEnv = options.env;
 
 		let entries: FeedEntry[];
 		if (options.entries !== undefined) {
 			entries = options.entries;
 		} else if (options.manifestPaths !== undefined) {
-			entries = await loadManifests(options.manifestPaths, { cwd: this.defaultCwd });
+			entries = await loadManifests(options.manifestPaths, { cwd });
 		} else {
 			const env = options.env ?? process.env;
-			const { paths, projectPath } = discoverManifestPaths(env, this.defaultCwd);
+			const { paths, projectPath } = discoverManifestPaths(env, cwd);
 			entries = await loadManifests(paths, {
 				projectPaths: projectPath ? [projectPath] : [],
-				cwd: this.defaultCwd,
+				cwd,
 			});
 		}
+		if (gen !== this.lifecycleGen) return;
 
 		this.entriesByName = new Map(entries.map((entry) => [entry.name, entry]));
 		this.configuredMeta.clear();
@@ -255,7 +269,7 @@ export class FeedsBridge implements FeedProvider {
 
 		const runner = new FeedRunner(entries, {
 			sessionId: options.sessionId,
-			cwd: this.defaultCwd,
+			cwd,
 			hostEnv: options.env,
 			decider: this.decider,
 			maxSubscribed: this.maxFeeds,
@@ -273,8 +287,14 @@ export class FeedsBridge implements FeedProvider {
 				this.logger?.(level, message, meta);
 			},
 		});
+		if (gen !== this.lifecycleGen) return;
 		this.runner = runner;
 		runner.start();
+		if (gen !== this.lifecycleGen) {
+			runner.stop();
+			if (this.runner === runner) this.runner = null;
+			return;
+		}
 		this.notifyStatus();
 	}
 
@@ -404,6 +424,12 @@ export class FeedsBridge implements FeedProvider {
 	}
 
 	subscribe(params: SubscribeFeedParams): SubscribeFeedResult {
+		if (this.stoppingCount > 0) {
+			return {
+				ok: false,
+				message: "feeds bridge is shutting down",
+			};
+		}
 		const hasFeed = typeof params.feed === "string" && params.feed.trim() !== "";
 		const hasCommand = typeof params.command === "string" && params.command.trim() !== "";
 		if (hasFeed === hasCommand) {
@@ -502,9 +528,14 @@ export class FeedsBridge implements FeedProvider {
 		try {
 			const id = this.runner.subscribe(feedName, params.scope, { once });
 			const meta = this.ensureConfiguredMeta(id);
-			meta.startedAt = meta.startedAt ?? this.now();
+			if (!alreadyActive) {
+				meta.startedAt = this.now();
+				meta.untilJob = params.untilJob;
+			} else {
+				meta.startedAt = meta.startedAt ?? this.now();
+				if (params.untilJob !== undefined) meta.untilJob = params.untilJob;
+			}
 			meta.once = once;
-			if (params.untilJob !== undefined) meta.untilJob = params.untilJob;
 			this.notifyStatus();
 			return { ok: true, id, scopeKind: "configured", existing: alreadyActive || undefined };
 		} catch (err) {
@@ -548,6 +579,7 @@ export class FeedsBridge implements FeedProvider {
 			status: "running",
 			child: null,
 			buffer: "",
+			bufferBytes: 0,
 			stderrChunks: [],
 			stderrBytes: 0,
 			deliveries: 0,
@@ -555,6 +587,8 @@ export class FeedsBridge implements FeedProvider {
 			pending: 0,
 			stopRequested: false,
 			escalateTimer: null,
+			postExitTimer: null,
+			armPostExitDrain: () => {},
 			exitPromise,
 			resolveExit,
 		};
@@ -582,6 +616,13 @@ export class FeedsBridge implements FeedProvider {
 		inst.child = child;
 		this.adHoc.set(id, inst);
 
+		let finalized = false;
+		const stdoutDecoder = new StringDecoder("utf8");
+
+		child.stderr?.on("error", (err) => {
+			if (finalized || inst.status !== "running") return;
+			this.faultAdHoc(inst, `stderr error: ${err instanceof Error ? err.message : String(err)}`);
+		});
 		child.stderr?.on("data", (chunk: Buffer | string) => {
 			if (inst.stderrBytes >= STDERR_CAP_BYTES) return;
 			const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
@@ -591,38 +632,99 @@ export class FeedsBridge implements FeedProvider {
 			inst.stderrBytes += slice.length;
 		});
 
+		const lineTooLongMessage = `malformed_output: line exceeds ${MAX_LINE_BYTES} bytes before newline`;
+		const appendStdoutText = (text: string): void => {
+			if (inst.status !== "running" || text === "") return;
+			let nl = text.indexOf("\n");
+			if (nl === -1) {
+				const chunkBytes = Buffer.byteLength(text, "utf8");
+				if (inst.bufferBytes + chunkBytes > MAX_LINE_BYTES) {
+					this.faultAdHoc(inst, lineTooLongMessage);
+					return;
+				}
+				inst.buffer += text;
+				inst.bufferBytes += chunkBytes;
+				return;
+			}
+
+			const firstPrefix = text.slice(0, nl);
+			const firstPrefixBytes = Buffer.byteLength(firstPrefix, "utf8");
+			if (inst.bufferBytes + firstPrefixBytes > MAX_LINE_BYTES) {
+				this.faultAdHoc(inst, lineTooLongMessage);
+				return;
+			}
+
+			const firstLine = inst.buffer + firstPrefix;
+			this.clearAdHocBuffers(inst);
+			if (firstLine.trim() !== "") {
+				this.handleAdHocLine(inst, firstLine);
+				if (inst.status !== "running") return;
+			}
+
+			let pos = nl + 1;
+			for (;;) {
+				nl = text.indexOf("\n", pos);
+				if (nl === -1) break;
+				const line = text.slice(pos, nl);
+				if (Buffer.byteLength(line, "utf8") > MAX_LINE_BYTES) {
+					this.faultAdHoc(inst, lineTooLongMessage);
+					return;
+				}
+				pos = nl + 1;
+				if (line.trim() !== "") {
+					this.handleAdHocLine(inst, line);
+					if (inst.status !== "running") return;
+				}
+			}
+
+			if (pos < text.length) {
+				const tail = text.slice(pos);
+				const tailBytes = Buffer.byteLength(tail, "utf8");
+				if (tailBytes > MAX_LINE_BYTES) {
+					this.faultAdHoc(inst, lineTooLongMessage);
+					return;
+				}
+				inst.buffer = tail;
+				inst.bufferBytes = tailBytes;
+			}
+		};
+
+		child.stdout?.on("error", (err) => {
+			if (finalized || inst.status !== "running") return;
+			this.faultAdHoc(inst, `stdout error: ${err instanceof Error ? err.message : String(err)}`);
+		});
 		child.stdout?.setEncoding("utf8");
 		child.stdout?.on("data", (chunk: string | Buffer) => {
 			if (inst.status !== "running") return;
-			inst.buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-			for (;;) {
-				const nl = inst.buffer.indexOf("\n");
-				if (nl === -1) break;
-				const line = inst.buffer.slice(0, nl);
-				inst.buffer = inst.buffer.slice(nl + 1);
-				if (line.trim() === "") continue;
-				this.handleAdHocLine(inst, line);
-				if (inst.status !== "running") return;
+			if (typeof chunk !== "string") {
+				const nlIdx = chunk.indexOf(0x0a);
+				const prefixBytes = nlIdx === -1 ? chunk.length : nlIdx;
+				if (inst.bufferBytes + prefixBytes > MAX_LINE_BYTES) {
+					this.faultAdHoc(inst, lineTooLongMessage);
+					return;
+				}
 			}
-			if (Buffer.byteLength(inst.buffer, "utf8") > MAX_LINE_BYTES) {
-				this.faultAdHoc(inst, `malformed_output: line exceeds ${MAX_LINE_BYTES} bytes before newline`);
-			}
+			const text = typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
+			appendStdoutText(text);
 		});
 
-		let finalized = false;
 		const finalize = (code: number | null, signal: NodeJS.Signals | null) => {
 			if (finalized) return;
 			finalized = true;
-			this.clearAdHocTimer(inst);
+			this.clearAdHocTimers(inst);
 			inst.child = null;
 			if (inst.status === "running") {
 				if (inst.stopRequested) {
 					inst.status = "stopped";
 				} else if (code === 0) {
+					const decodedTail = stdoutDecoder.end();
+					if (decodedTail !== "") {
+						appendStdoutText(decodedTail);
+					}
 					// Flush a trailing unterminated non-empty line on clean exit.
-					if (inst.buffer.trim() !== "") {
+					if (inst.status === "running" && inst.buffer.trim() !== "") {
 						const tail = inst.buffer;
-						inst.buffer = "";
+						this.clearAdHocBuffers(inst);
 						this.handleAdHocLine(inst, tail);
 					}
 					if (inst.status === "running") {
@@ -636,8 +738,31 @@ export class FeedsBridge implements FeedProvider {
 					this.lastError = inst.lastError;
 				}
 			}
+			this.clearAdHocBuffers(inst);
 			inst.resolveExit();
 			this.notifyStatus();
+		};
+
+		inst.armPostExitDrain = (code, signal) => {
+			if (finalized || inst.postExitTimer !== null) return;
+			inst.postExitTimer = setTimeout(() => {
+				inst.postExitTimer = null;
+				if (finalized) return;
+				const stdout = child.stdout;
+				const stderr = child.stderr;
+				finalize(code, signal);
+				try {
+					stdout?.destroy();
+				} catch {
+					// Ignore destroy errors after post-exit drain timeout.
+				}
+				try {
+					stderr?.destroy();
+				} catch {
+					// Ignore destroy errors after post-exit drain timeout.
+				}
+			}, POST_EXIT_DRAIN_MS);
+			inst.postExitTimer.unref?.();
 		};
 
 		child.onError((err) => {
@@ -648,7 +773,8 @@ export class FeedsBridge implements FeedProvider {
 				inst.lastError = `process error: ${err.message}`;
 				this.lastError = inst.lastError;
 			}
-			this.clearAdHocTimer(inst);
+			this.clearAdHocTimers(inst);
+			this.clearAdHocBuffers(inst);
 			inst.child = null;
 			inst.resolveExit();
 			this.notifyStatus();
@@ -656,9 +782,12 @@ export class FeedsBridge implements FeedProvider {
 
 		child.onExit((code, signal) => {
 			// Wait for onClose when available so piped stdout/stderr finish draining
-			// before transitioning out of "running" (Node emits exit before close).
+			// before transitioning out of "running" (Node emits exit before close),
+			// bounded by a post-exit drain timer in case a grandchild holds stdio open.
 			if (!child.onClose) {
 				finalize(code, signal);
+			} else {
+				inst.armPostExitDrain(code, signal);
 			}
 		});
 
@@ -721,11 +850,20 @@ export class FeedsBridge implements FeedProvider {
 		this.stopAdHoc(inst, "faulted");
 	}
 
-	private clearAdHocTimer(inst: AdHocInstance): void {
+	private clearAdHocTimers(inst: AdHocInstance): void {
 		if (inst.escalateTimer !== null) {
 			clearTimeout(inst.escalateTimer);
 			inst.escalateTimer = null;
 		}
+		if (inst.postExitTimer !== null) {
+			clearTimeout(inst.postExitTimer);
+			inst.postExitTimer = null;
+		}
+	}
+
+	private clearAdHocBuffers(inst: AdHocInstance): void {
+		inst.buffer = "";
+		inst.bufferBytes = 0;
 	}
 
 	private killAdHocProcess(child: SpawnedProcess, signal: NodeJS.Signals): void {
@@ -748,9 +886,10 @@ export class FeedsBridge implements FeedProvider {
 	private stopAdHoc(inst: AdHocInstance, targetStatus: "stopped" | "ended" | "faulted"): void {
 		inst.stopRequested = true;
 		inst.status = targetStatus;
+		this.clearAdHocBuffers(inst);
 		const child = inst.child;
 		if (!child) {
-			this.clearAdHocTimer(inst);
+			this.clearAdHocTimers(inst);
 			inst.resolveExit();
 			this.notifyStatus();
 			return;
@@ -761,6 +900,7 @@ export class FeedsBridge implements FeedProvider {
 				inst.escalateTimer = null;
 				if (inst.child) {
 					this.killAdHocProcess(inst.child, "SIGKILL");
+					inst.armPostExitDrain(null, "SIGKILL");
 				}
 			}, SIGKILL_ESCALATION_MS);
 			inst.escalateTimer.unref?.();
@@ -872,30 +1012,47 @@ export class FeedsBridge implements FeedProvider {
 	}
 
 	async stop(): Promise<void> {
-		for (const timer of this.timers.values()) {
-			timer.stop("shutdown");
-		}
-		this.timers.clear();
+		this.lifecycleGen += 1;
+		await this.stopInternal();
+	}
 
-		const exits: Promise<void>[] = [];
-		for (const inst of this.adHoc.values()) {
-			if (inst.child || inst.status === "running") {
-				this.stopAdHoc(inst, "stopped");
-				exits.push(inst.exitPromise);
-			} else {
-				this.clearAdHocTimer(inst);
+	private async stopInternal(): Promise<void> {
+		this.stoppingCount += 1;
+		try {
+			for (;;) {
+				for (const timer of this.timers.values()) {
+					timer.stop("shutdown");
+				}
+				this.timers.clear();
+
+				const exits: Promise<void>[] = [];
+				for (const inst of this.adHoc.values()) {
+					if (inst.child || inst.status === "running") {
+						this.stopAdHoc(inst, "stopped");
+						exits.push(inst.exitPromise);
+					} else {
+						this.clearAdHocTimers(inst);
+						this.clearAdHocBuffers(inst);
+					}
+				}
+				if (exits.length > 0) {
+					await Promise.all(exits);
+				}
+				this.adHoc.clear();
+
+				if (this.runner) {
+					this.runner.stop();
+					this.runner = null;
+				}
+				this.configuredMeta.clear();
+
+				if (this.timers.size === 0 && this.adHoc.size === 0 && this.runner === null) {
+					break;
+				}
 			}
+		} finally {
+			this.stoppingCount -= 1;
 		}
-		if (exits.length > 0) {
-			await Promise.all(exits);
-		}
-		this.adHoc.clear();
-
-		if (this.runner) {
-			this.runner.stop();
-			this.runner = null;
-		}
-		this.configuredMeta.clear();
 		this.notifyStatus();
 	}
 

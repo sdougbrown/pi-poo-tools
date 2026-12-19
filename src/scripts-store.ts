@@ -58,7 +58,7 @@ export function shellQuote(value: string): string {
  * `$1`, `$2`, ... without shell injection and without consuming stdin.
  */
 export function buildScriptCommand(resolved: ResolvedScript, args: readonly string[] = []): ScriptCommand {
-	const parts = ["bash", "-c", shellQuote(resolved.source), shellQuote(resolved.name)];
+	const parts = ["bash", "-c", "--", shellQuote(resolved.source), shellQuote(resolved.name)];
 	for (const arg of args) {
 		parts.push(shellQuote(arg));
 	}
@@ -160,7 +160,7 @@ export class ScriptStore {
 				name: raw.name,
 				engine: "bash",
 				source: raw.source,
-				description: normalizeDescription(raw.description),
+				description: normalizeDescription(typeof raw.description === "string" ? raw.description : undefined),
 				revision,
 				sha256: typeof raw.sha256 === "string" && raw.sha256.length > 0 ? raw.sha256 : sha256Hex(raw.source),
 				createdAt: typeof raw.createdAt === "number" ? raw.createdAt : this.now(),

@@ -119,8 +119,18 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 
 	let lastCtx: ExtensionContext | undefined;
 	let isSettling = false;
+	let isStreaming = false;
+	let isCompacting = false;
 	let shuttingDown = false;
+	let pendingCompactFlush: ReturnType<typeof setImmediate> | undefined;
 	const activeForeground = new Set<RunningBashHandle>();
+
+	const clearPendingCompactFlush = () => {
+		if (pendingCompactFlush !== undefined) {
+			clearImmediate(pendingCompactFlush);
+			pendingCompactFlush = undefined;
+		}
+	};
 
 	const scriptStore = new ScriptStore({ now });
 
@@ -149,17 +159,25 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 
 	const refreshStatus = () => {
 		if (shuttingDown || !lastCtx) return;
-		if (!updateStatusBar(lastCtx, jobManager.runningCounts())) {
-			lastCtx = undefined;
-			shuttingDown = true;
+		try {
+			if (!updateStatusBar(lastCtx, jobManager.runningCounts())) {
+				lastCtx = undefined;
+				shuttingDown = true;
+			}
+		} catch {
+			// Async feed/timer/job callbacks must never crash on UI errors.
 		}
 	};
 
 	const updateForegroundHint = (active: boolean) => {
 		if (shuttingDown || !lastCtx) return;
-		if (!setForegroundHint(lastCtx, active, config.showHints)) {
-			lastCtx = undefined;
-			shuttingDown = true;
+		try {
+			if (!setForegroundHint(lastCtx, active, config.showHints)) {
+				lastCtx = undefined;
+				shuttingDown = true;
+			}
+		} catch {
+			// Never let a hint widget error break command lifecycle.
 		}
 	};
 
@@ -173,7 +191,16 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 				throw err;
 			}
 		},
-		isSettling: () => isSettling,
+		isSettling: () => {
+			if (isSettling || isCompacting) return true;
+			if (shuttingDown || !lastCtx || isStreaming) return false;
+			try {
+				return !lastCtx.isIdle();
+			} catch (err) {
+				markStaleIfError(err);
+				throw err;
+			}
+		},
 		sendMessage(content: string, options: EventDeliveryOptions): boolean {
 			if (shuttingDown) return false;
 			try {
@@ -494,6 +521,21 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 			}
 
 			const { handle, autoPromoted } = runResult;
+			if (shuttingDown) {
+				await handle.cancel("cancelled").catch(() => {});
+				if (preRegisteredJobId !== undefined) {
+					jobManager.completeJob({
+						id: preRegisteredJobId,
+						outcome: "cancelled",
+						summary,
+					});
+				}
+				return {
+					content: [{ type: "text", text: "Command cancelled during session shutdown." }],
+					isError: true,
+					details: undefined,
+				};
+			}
 			let jobId: string;
 			if (preRegisteredJobId !== undefined) {
 				jobId = preRegisteredJobId;
@@ -959,8 +1001,11 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 
 	// Lifecycle hooks
 	pi.on("session_start", async (event, ctx) => {
+		clearPendingCompactFlush();
 		shuttingDown = false;
 		isSettling = false;
+		isStreaming = false;
+		isCompacting = false;
 		lastCtx = ctx;
 		if (!explicitConfig) {
 			const piSettings = readPiPooToolsSettings(pi);
@@ -1001,20 +1046,36 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		// detach lastCtx and set shuttingDown synchronously before any await so async
 		// callbacks can never touch a stale ctx or pi.
 		const ctxAtShutdown = lastCtx;
+		clearPendingCompactFlush();
 		shuttingDown = true;
 		isSettling = false;
+		isStreaming = false;
+		isCompacting = false;
 		lastCtx = undefined;
-		setForegroundHint(ctxAtShutdown, false, config.showHints);
-		updateStatusBar(ctxAtShutdown, { bounded: 0, service: 0, feeds: 0 });
-		if (event.reason === "reload") {
-			await jobManager.shutdown({ keepRunning: true });
+		try {
+			setForegroundHint(ctxAtShutdown, false, config.showHints);
+		} catch {
+			// Always complete job/feed teardown even if the UI throws.
+		}
+		try {
+			updateStatusBar(ctxAtShutdown, { bounded: 0, service: 0, feeds: 0 });
+		} catch {
+			// Always complete job/feed teardown even if the UI throws.
+		}
+		try {
+			if (event.reason === "reload") {
+				await jobManager.shutdown({ keepRunning: true });
+				return;
+			}
+			const cancels = [...activeForeground].map((handle) => handle.cancel("cancelled").catch(() => {}));
+			if (cancels.length > 0) {
+				await Promise.allSettled(cancels);
+			}
+			await jobManager.shutdown({ keepRunning: false });
+		} finally {
 			await feedsBridge.stop();
 			eventBus.clear();
-			return;
 		}
-		await jobManager.shutdown({ keepRunning: false });
-		await feedsBridge.stop();
-		eventBus.clear();
 	});
 
 	pi.on("tool_call", (event, ctx) => {
@@ -1050,8 +1111,57 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		};
 	});
 
+	pi.on("agent_start", (_event, ctx) => {
+		setLastCtx(ctx);
+		clearPendingCompactFlush();
+		isStreaming = true;
+		isSettling = false;
+	});
+
+	pi.on("agent_end", (_event, ctx) => {
+		setLastCtx(ctx);
+		isStreaming = false;
+	});
+
+	pi.on("session_before_compact", (_event, ctx) => {
+		setLastCtx(ctx);
+		clearPendingCompactFlush();
+		isCompacting = true;
+	});
+
+	pi.on("session_compact", (event, ctx) => {
+		setLastCtx(ctx);
+		clearPendingCompactFlush();
+		isCompacting = false;
+		if (event.willRetry || isStreaming) return;
+		const flushed = eventBus.onAgentSettled();
+		refreshStatus();
+		if (!flushed && event.reason === "manual" && eventBus.pendingCount() > 0) {
+			// Pi clears manual compaction's isCompacting flag right after this hook returns.
+			pendingCompactFlush = setImmediate(() => {
+				pendingCompactFlush = undefined;
+				if (shuttingDown || isCompacting || isSettling || isStreaming) return;
+				eventBus.onAgentSettled();
+				refreshStatus();
+			});
+		}
+	});
+
+	pi.on("session_compact_failed", (_event, ctx) => {
+		setLastCtx(ctx);
+		clearPendingCompactFlush();
+		isCompacting = false;
+		if (!isStreaming) {
+			eventBus.onAgentSettled();
+			refreshStatus();
+		}
+	});
+
 	pi.on("turn_start", (_event, ctx) => {
 		setLastCtx(ctx);
+		clearPendingCompactFlush();
+		isCompacting = false;
+		isStreaming = true;
 		if (isSettling) {
 			isSettling = false;
 			eventBus.onAgentSettled();
@@ -1071,7 +1181,10 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 
 	pi.on("agent_settled", (_event, ctx) => {
 		setLastCtx(ctx);
+		clearPendingCompactFlush();
 		isSettling = false;
+		isStreaming = false;
+		isCompacting = false;
 		eventBus.onAgentSettled();
 		refreshStatus();
 	});
