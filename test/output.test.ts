@@ -17,16 +17,19 @@ import {
 	DEFAULT_MAX_JOB_TIMEOUT_MS,
 	DEFAULT_MAX_RUNNING,
 	DEFAULT_SLEEP_THRESHOLD_S,
+	MAX_FEED_INSTANCES,
 	loadConfig,
 } from "../src/types.ts";
 
 describe("loadConfig", () => {
 	it("returns defaults when env is empty", () => {
+		assert.equal(MAX_FEED_INSTANCES, 32);
 		assert.deepEqual(loadConfig({}), {
 			autoBgMs: DEFAULT_AUTO_BG_MS,
 			jobTimeoutMs: DEFAULT_JOB_TIMEOUT_MS,
 			maxJobTimeoutMs: DEFAULT_MAX_JOB_TIMEOUT_MS,
 			maxRunning: DEFAULT_MAX_RUNNING,
+			maxFeeds: MAX_FEED_INSTANCES,
 			sleepThresholdS: DEFAULT_SLEEP_THRESHOLD_S,
 			maxUnattendedWakes: 0,
 			onIdle: "wake",
@@ -40,6 +43,7 @@ describe("loadConfig", () => {
 			PI_POO_JOB_TIMEOUT_MS: "60000",
 			PI_POO_MAX_JOB_TIMEOUT_MS: "-5",
 			PI_POO_MAX_RUNNING: "abc",
+			PI_POO_MAX_FEEDS: "12",
 			PI_POO_SLEEP_THRESHOLD_S: "30",
 			PI_POO_MAX_UNATTENDED_WAKES: "3",
 			PI_POO_ON_IDLE: "hold",
@@ -49,10 +53,15 @@ describe("loadConfig", () => {
 		assert.equal(cfg.jobTimeoutMs, 60_000);
 		assert.equal(cfg.maxJobTimeoutMs, DEFAULT_MAX_JOB_TIMEOUT_MS);
 		assert.equal(cfg.maxRunning, DEFAULT_MAX_RUNNING);
+		assert.equal(cfg.maxFeeds, 12);
 		assert.equal(cfg.sleepThresholdS, 30);
 		assert.equal(cfg.maxUnattendedWakes, 3);
 		assert.equal(cfg.onIdle, "hold");
 		assert.equal(cfg.showHints, false);
+
+		for (const bad of ["0", "-1", "1.5", "abc", ""]) {
+			assert.equal(loadConfig({ PI_POO_MAX_FEEDS: bad }).maxFeeds, MAX_FEED_INSTANCES);
+		}
 	});
 });
 

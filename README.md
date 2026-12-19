@@ -46,6 +46,7 @@ There is no `feeds_check` tool — `on_idle: "hold"` feeds coalesce automaticall
 | `PI_POO_JOB_TIMEOUT_MS` | `1800000` | Default bounded job timeout in ms (`30m`) |
 | `PI_POO_MAX_JOB_TIMEOUT_MS` | `14400000` | Max requested timeout in ms (`4h`) |
 | `PI_POO_MAX_RUNNING` | `64` | Maximum concurrent running jobs |
+| `PI_POO_MAX_FEEDS` | `32` | Maximum concurrent active subscribed feeds (configured, timer, and ad-hoc) |
 | `PI_POO_SLEEP_THRESHOLD_S` | `15` | Leading `sleep` block threshold in seconds (`0` disables) |
 | `PI_POO_MAX_UNATTENDED_WAKES` | `0` | Cap on consecutive idle wakes (`0` = unlimited) |
 | `PI_POO_ON_IDLE` | `wake` | Default idle delivery mode (`wake` \| `hold`) |

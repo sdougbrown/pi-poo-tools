@@ -334,7 +334,7 @@ describe("FeedsBridge — validation, timers, ad-hoc feeds, and cap", () => {
 		}
 	});
 
-	it("enforces the shared 8-instance cap across configured, timer, and ad-hoc feeds", async () => {
+	it("enforces the shared 32-instance cap across configured, timer, and ad-hoc feeds", async () => {
 		const clock = new FakeClock();
 		const port = new FakeProcessPort();
 		const bridge = new FeedsBridge({
@@ -347,7 +347,7 @@ describe("FeedsBridge — validation, timers, ad-hoc feeds, and cap", () => {
 		const optionalEntry: FeedEntry = {
 			name: "opt",
 			description: "Optional",
-			command: [process.execPath, "-e", "setInterval(() => {}, 10000)"],
+			command: ["sleep", "60"],
 			env: {},
 			restart: false,
 			onIdle: "wake",
@@ -358,29 +358,93 @@ describe("FeedsBridge — validation, timers, ad-hoc feeds, and cap", () => {
 		};
 		await bridge.start({ entries: [optionalEntry] });
 		try {
-			// 3 configured + 3 timer + 2 ad-hoc = 8
-			for (let i = 0; i < 3; i++) {
+			// 12 configured + 10 timer + 10 ad-hoc = 32
+			for (let i = 0; i < 12; i++) {
 				assert.equal(bridge.subscribe({ feed: "opt", scope: { k: String(i) } }).ok, true);
 			}
-			for (let i = 0; i < 3; i++) {
+			for (let i = 0; i < 10; i++) {
 				assert.equal(bridge.subscribe({ feed: "timer", scope: { schedule: `${i + 1}m` } }).ok, true);
 			}
-			for (let i = 0; i < 2; i++) {
+			for (let i = 0; i < 10; i++) {
 				assert.equal(bridge.subscribe({ command: `watch-${i}` }).ok, true);
 			}
-			assert.equal(bridge.activeSubscribedCount(), 8);
+			assert.equal(bridge.activeSubscribedCount(), 32);
 
-			const ninthTimer = bridge.subscribe({ feed: "timer", scope: { schedule: "99s" } });
-			assert.equal(ninthTimer.ok, false);
-			if (!ninthTimer.ok) assert.match(ninthTimer.message, /cap reached \(8\)/);
+			const overTimer = bridge.subscribe({ feed: "timer", scope: { schedule: "99s" } });
+			assert.equal(overTimer.ok, false);
+			if (!overTimer.ok) assert.match(overTimer.message, /cap reached \(32\)/);
 
-			const ninthAdHoc = bridge.subscribe({ command: "watch-extra" });
-			assert.equal(ninthAdHoc.ok, false);
+			const overAdHoc = bridge.subscribe({ command: "watch-extra" });
+			assert.equal(overAdHoc.ok, false);
+			if (!overAdHoc.ok) assert.match(overAdHoc.message, /cap reached \(32\)/);
 
-			const ninthConfigured = bridge.subscribe({ feed: "opt", scope: { k: "extra" } });
-			assert.equal(ninthConfigured.ok, false);
+			const overConfigured = bridge.subscribe({ feed: "opt", scope: { k: "extra" } });
+			assert.equal(overConfigured.ok, false);
+			if (!overConfigured.ok) assert.match(overConfigured.message, /cap reached \(32\)/);
 		} finally {
 			await bridge.stop();
+		}
+	});
+
+	it("validates maxFeeds and passes it through to FeedRunner as maxSubscribed", async () => {
+		for (const bad of [0, -1, 1.5, Number.NaN]) {
+			assert.throws(() => new FeedsBridge({ onFeedItem: () => true, maxFeeds: bad }), RangeError);
+		}
+
+		// Lower cap (2) applies across all feed kinds.
+		const clock = new FakeClock();
+		const port = new FakeProcessPort();
+		const smallBridge = new FeedsBridge({
+			onFeedItem: () => true,
+			processPort: port,
+			now: clock.now,
+			setTimer: clock.setTimer,
+			clearTimer: clock.clearTimer,
+			maxFeeds: 2,
+		});
+		const optionalEntry: FeedEntry = {
+			name: "opt",
+			description: "Optional",
+			command: ["sleep", "60"],
+			env: {},
+			restart: false,
+			onIdle: "wake",
+			maxPending: 4,
+			optional: true,
+			scope: { k: { type: "string" } },
+			source: "test",
+		};
+		await smallBridge.start({ entries: [optionalEntry] });
+		try {
+			assert.equal(smallBridge.subscribe({ feed: "opt", scope: { k: "0" } }).ok, true);
+			assert.equal(smallBridge.subscribe({ feed: "timer", scope: { schedule: "1m" } }).ok, true);
+			assert.equal(smallBridge.activeSubscribedCount(), 2);
+
+			const third = smallBridge.subscribe({ command: "watch-extra" });
+			assert.equal(third.ok, false);
+			if (!third.ok) assert.match(third.message, /cap reached \(2\)/);
+		} finally {
+			await smallBridge.stop();
+		}
+
+		// Cap above FeedRunner's default 32 proves maxSubscribed is forwarded.
+		const largeBridge = new FeedsBridge({
+			onFeedItem: () => true,
+			maxFeeds: 33,
+		});
+		await largeBridge.start({ entries: [optionalEntry] });
+		try {
+			for (let i = 0; i < 33; i++) {
+				const sub = largeBridge.subscribe({ feed: "opt", scope: { k: String(i) } });
+				assert.equal(sub.ok, true, `expected configured subscription ${i} to succeed`);
+			}
+			assert.equal(largeBridge.activeSubscribedCount(), 33);
+
+			const over = largeBridge.subscribe({ feed: "opt", scope: { k: "33" } });
+			assert.equal(over.ok, false);
+			if (!over.ok) assert.match(over.message, /cap reached \(33\)/);
+		} finally {
+			await largeBridge.stop();
 		}
 	});
 

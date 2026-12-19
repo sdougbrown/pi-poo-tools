@@ -13,7 +13,7 @@ export const TAIL_MAX_BYTES = 4096;
 export const TAIL_MAX_LINES = 40;
 export const OUTPUT_MAX_BYTES = 51_200;
 export const OUTPUT_MAX_LINES = 2000;
-export const MAX_FEED_INSTANCES = 8;
+export const MAX_FEED_INSTANCES = 32;
 export const DEFAULT_AD_HOC_MAX_DELIVERIES = 256;
 
 export type DeliveryMode = "steer" | "followUp";
@@ -29,6 +29,8 @@ export interface PooToolsConfig {
 	maxJobTimeoutMs: number;
 	/** Maximum concurrently running background jobs. */
 	maxRunning: number;
+	/** Maximum concurrently active subscribed feed instances (configured, timer, and ad-hoc). */
+	maxFeeds: number;
 	/** Refuse leading `sleep >= sleepThresholdS` while bounded jobs run. 0 disables guard. */
 	sleepThresholdS: number;
 	/** Cap on unattended idle wakes. 0 means unlimited. */
@@ -46,6 +48,13 @@ function parseNonNegativeInt(raw: string | undefined, fallback: number): number 
 	return parsed;
 }
 
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+	if (raw === undefined || raw.trim() === "") return fallback;
+	const parsed = Number(raw);
+	if (!Number.isInteger(parsed) || parsed < 1) return fallback;
+	return parsed;
+}
+
 function parseOnIdle(raw: string | undefined, fallback: OnIdleMode): OnIdleMode {
 	if (raw === "wake" || raw === "hold") return raw;
 	return fallback;
@@ -57,6 +66,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>> = p
 		jobTimeoutMs: parseNonNegativeInt(env.PI_POO_JOB_TIMEOUT_MS, DEFAULT_JOB_TIMEOUT_MS),
 		maxJobTimeoutMs: parseNonNegativeInt(env.PI_POO_MAX_JOB_TIMEOUT_MS, DEFAULT_MAX_JOB_TIMEOUT_MS),
 		maxRunning: parseNonNegativeInt(env.PI_POO_MAX_RUNNING, DEFAULT_MAX_RUNNING),
+		maxFeeds: parsePositiveInt(env.PI_POO_MAX_FEEDS, MAX_FEED_INSTANCES),
 		sleepThresholdS: parseNonNegativeInt(env.PI_POO_SLEEP_THRESHOLD_S, DEFAULT_SLEEP_THRESHOLD_S),
 		maxUnattendedWakes: parseNonNegativeInt(env.PI_POO_MAX_UNATTENDED_WAKES, DEFAULT_MAX_UNATTENDED_WAKES),
 		onIdle: parseOnIdle(env.PI_POO_ON_IDLE, DEFAULT_ON_IDLE),

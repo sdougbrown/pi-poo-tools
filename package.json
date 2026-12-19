@@ -43,7 +43,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@dougbots/agent-feeds-core": "^0.4.1"
+    "@dougbots/agent-feeds-core": "^0.5.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

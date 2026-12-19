@@ -57,7 +57,7 @@ export interface PooExtensionDeps {
 	spillDir?: string;
 	now?: () => number;
 	decider?: QuestionDecider;
-	maxFeedInstances?: number;
+	maxFeeds?: number;
 	setTimer?: (fn: () => void, ms: number) => TimerHandleLike;
 	clearTimer?: (handle: TimerHandleLike) => void;
 }
@@ -244,7 +244,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		processPort: port,
 		decider: deps?.decider,
 		now,
-		maxFeedInstances: deps?.maxFeedInstances,
+		maxFeeds: deps?.maxFeeds ?? config.maxFeeds,
 		setTimer: deps?.setTimer,
 		clearTimer: deps?.clearTimer,
 		onFeedItem(item) {

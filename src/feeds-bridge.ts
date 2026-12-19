@@ -39,7 +39,7 @@ export interface FeedsBridgeOptions {
 	logger?: RunnerLogger;
 	nextSeq?: () => number;
 	now?: () => number;
-	maxFeedInstances?: number;
+	maxFeeds?: number;
 	setTimer?: (fn: () => void, delayMs: number) => TimerHandleLike;
 	clearTimer?: (handle: TimerHandleLike) => void;
 }
@@ -176,7 +176,7 @@ function formatTimerInstanceId(schedule: string, once: boolean, untilJob: string
 /**
  * Unified feeds manager implementing `FeedProvider` on top of `@dougbots/agent-feeds-core`.
  *
- * Manages three feed kinds under one shared instance cap (`MAX_FEED_INSTANCES = 8`):
+ * Manages three feed kinds under one shared instance cap (defaults to `MAX_FEED_INSTANCES = 32`, configurable via `maxFeeds`):
  * - Configured manifest feeds via `FeedRunner` (preserving per-feed `onIdle` & `delivery`,
  *   tracking `lastError` via `logger`, and cleanly shutting down on `stop()`).
  * - Built-in `timer` feeds (`scope: { schedule }`).
@@ -190,7 +190,7 @@ export class FeedsBridge implements FeedProvider {
 	private readonly logger?: RunnerLogger;
 	private readonly nextSeq: () => number;
 	private readonly now: () => number;
-	private readonly maxFeedInstances: number;
+	private readonly maxFeeds: number;
 	private readonly setTimer?: (fn: () => void, delayMs: number) => TimerHandleLike;
 	private readonly clearTimer?: (handle: TimerHandleLike) => void;
 
@@ -213,7 +213,11 @@ export class FeedsBridge implements FeedProvider {
 		this.logger = options.logger;
 		this.now = options.now ?? (() => this.processPort.now());
 		this.nextSeq = options.nextSeq ?? (() => ++this.seqCounter);
-		this.maxFeedInstances = options.maxFeedInstances ?? MAX_FEED_INSTANCES;
+		const maxFeeds = options.maxFeeds ?? MAX_FEED_INSTANCES;
+		if (!Number.isInteger(maxFeeds) || maxFeeds < 1) {
+			throw new RangeError(`maxFeeds must be a positive integer, got ${String(maxFeeds)}`);
+		}
+		this.maxFeeds = maxFeeds;
 		this.setTimer = options.setTimer;
 		this.clearTimer = options.clearTimer;
 	}
@@ -246,6 +250,7 @@ export class FeedsBridge implements FeedProvider {
 			cwd: this.defaultCwd,
 			hostEnv: options.env,
 			decider: this.decider,
+			maxSubscribed: this.maxFeeds,
 			onEvent: (event) => this.handleConfiguredEvent(event),
 			logger: (level, message, meta) => {
 				const feedKey = typeof meta?.feed === "string" ? meta.feed : undefined;
@@ -430,10 +435,10 @@ export class FeedsBridge implements FeedProvider {
 			return { ok: true, id, scopeKind: "timer", existing: true };
 		}
 
-		if (this.activeSubscribedCount() >= this.maxFeedInstances) {
+		if (this.activeSubscribedCount() >= this.maxFeeds) {
 			return {
 				ok: false,
-				message: `feed instance cap reached (${this.maxFeedInstances}); cancel an active subscription first`,
+				message: `feed instance cap reached (${this.maxFeeds}); cancel an active subscription first`,
 			};
 		}
 
@@ -479,10 +484,10 @@ export class FeedsBridge implements FeedProvider {
 		const predictedId = instanceId(feedName, params.scope, once);
 		const existingRow = this.runner.status().find((row) => row.id === predictedId);
 		const alreadyActive = existingRow !== undefined && isActiveStatus(existingRow.state);
-		if (!alreadyActive && this.activeSubscribedCount() >= this.maxFeedInstances) {
+		if (!alreadyActive && this.activeSubscribedCount() >= this.maxFeeds) {
 			return {
 				ok: false,
-				message: `feed instance cap reached (${this.maxFeedInstances}); cancel an active subscription first`,
+				message: `feed instance cap reached (${this.maxFeeds}); cancel an active subscription first`,
 			};
 		}
 
@@ -500,10 +505,10 @@ export class FeedsBridge implements FeedProvider {
 	}
 
 	private subscribeAdHoc(params: SubscribeFeedParams): SubscribeFeedResult {
-		if (this.activeSubscribedCount() >= this.maxFeedInstances) {
+		if (this.activeSubscribedCount() >= this.maxFeeds) {
 			return {
 				ok: false,
-				message: `feed instance cap reached (${this.maxFeedInstances}); cancel an active subscription first`,
+				message: `feed instance cap reached (${this.maxFeeds}); cancel an active subscription first`,
 			};
 		}
 
