@@ -51,6 +51,49 @@ There is no `feeds_check` tool — `on_idle: "hold"` feeds coalesce automaticall
 | `PI_POO_ON_IDLE` | `wake` | Default idle delivery mode (`wake` \| `hold`) |
 | `PI_POO_HINT` | *(enabled)* | Set to `0` to hide the `ctrl+shift+b` / `/bg` hint widget |
 
+## Footer / theme integration
+
+Active counts are published under the extension status key `"poo"` in the format:
+
+```text
+poo: N job(s) · M svc · K feed(s)
+```
+
+Zero-count segments are omitted, and the status is cleared (`undefined`) when all three counts are zero.
+
+To render custom badges in a Pi footer (`ctx.ui.setFooter`), read `footerData.getExtensionStatuses().get("poo")`, split bounded jobs (``), services (`󰒋`), and active feeds (``), and filter `"poo"` out of any raw extension status list:
+
+```ts
+function parsePooBadges(status: string | undefined): string[] {
+	if (!status) return [];
+	const jobs = Number(status.match(/\b(\d+)\s+jobs?\b/)?.[1] ?? 0);
+	const svc = Number(status.match(/\b(\d+)\s+svc\b/)?.[1] ?? 0);
+	const feeds = Number(status.match(/\b(\d+)\s+feeds?\b/)?.[1] ?? 0);
+	const badges: string[] = [];
+	if (jobs > 0) badges.push(` ${jobs}`);
+	if (svc > 0) badges.push(`󰒋 ${svc}`);
+	if (feeds > 0) badges.push(` ${feeds}`);
+	return badges;
+}
+
+ctx.ui.setFooter((_tui, _theme, footerData) => ({
+	dispose() {},
+	invalidate() {},
+	render(_width: number): string[] {
+		const extensionStatuses = footerData.getExtensionStatuses();
+		const badges = parsePooBadges(extensionStatuses.get("poo"));
+		const otherStatuses = Array.from(extensionStatuses.entries())
+			.filter(([key]) => key !== "poo")
+			.map(([, value]) => value.replace(/[\r\n\t]/g, " ").replace(/ +/g, " ").trim())
+			.filter(Boolean);
+		const lines: string[] = [];
+		if (badges.length > 0) lines.push(badges.join(" "));
+		if (otherStatuses.length > 0) lines.push(otherStatuses.join(" "));
+		return lines;
+	},
+}));
+```
+
 ## Development
 
 ```bash
