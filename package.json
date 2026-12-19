@@ -1,6 +1,6 @@
 {
   "name": "@dougbots/pi-poo-tools",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Event-driven async jobs, feeds, scripts, and bash hygiene for Pi",
   "type": "module",
   "keywords": [
