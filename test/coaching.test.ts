@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
 	BASH_PROMPT_GUIDELINES,
+	FEEDS_PROMPT_GUIDELINES,
 	JOBS_PROMPT_GUIDELINES,
 	SCRIPTS_PROMPT_GUIDELINES,
-	SUBSCRIBE_FEED_PROMPT_GUIDELINES,
 	formatAutoPromotedText,
 	formatDuplicateJobText,
 	formatDurationBudgetWarning,
@@ -19,7 +19,7 @@ describe("prompt guidelines", () => {
 		for (const group of [
 			BASH_PROMPT_GUIDELINES,
 			JOBS_PROMPT_GUIDELINES,
-			SUBSCRIBE_FEED_PROMPT_GUIDELINES,
+			FEEDS_PROMPT_GUIDELINES,
 			SCRIPTS_PROMPT_GUIDELINES,
 		]) {
 			assert.ok(group.length > 0);
@@ -40,10 +40,12 @@ describe("prompt guidelines", () => {
 		assert.match(jobs, /detach/);
 		assert.match(jobs, /inspect/);
 
-		const feeds = SUBSCRIBE_FEED_PROMPT_GUIDELINES.join("\n");
-		assert.match(feeds, /"feed":"timer"/);
-		assert.match(feeds, /"once":true/);
-		assert.match(feeds, /"until_job":"j3"/);
+		const feeds = FEEDS_PROMPT_GUIDELINES.join("\n");
+		assert.match(feeds, /feeds\(action="subscribe", feed="timer"/);
+		assert.match(feeds, /"once":true|once=true/);
+		assert.match(feeds, /"until_job":"j3"|until_job="j3"/);
+		assert.match(feeds, /feeds\(action="inspect"/);
+		assert.match(feeds, /feeds\(action="cancel"/);
 		assert.match(feeds, /no feeds_check/i);
 
 		const scripts = SCRIPTS_PROMPT_GUIDELINES.join("\n");
@@ -80,14 +82,15 @@ describe("coaching formatters", () => {
 		assert.equal(formatRunningJobsHint([]), "");
 		const hint = formatRunningJobsHint(["j2", "j5"]);
 		assert.match(hint, /j2, j5/);
-		assert.match(hint, /"until_job":"j2"/);
+		assert.match(hint, /feeds\(action="subscribe"/);
+		assert.match(hint, /until_job="j2"/);
 	});
 
 	it("formats sleep and no-op blocked reasons", () => {
 		const sleep = formatSleepBlockedReason("sleep", "sleep 60", ["j1"]);
 		assert.match(sleep, /Refused sleep \(sleep 60\)/);
 		assert.match(sleep, /j1/);
-		assert.match(sleep, /"feed":"timer"/);
+		assert.match(sleep, /feeds\(action="subscribe", feed="timer"/);
 
 		const noop = formatSleepBlockedReason("noop", "true", ["j3", "j4"]);
 		assert.match(noop, /Refused no-op \(true\)/);
@@ -101,7 +104,7 @@ describe("coaching formatters", () => {
 
 		const inspectReason = formatRepeatPollBlockedReason("inspect", "j9");
 		assert.match(inspectReason, /jobs\(action="inspect"\) for j9/);
-		assert.match(inspectReason, /"until_job":"j9"/);
+		assert.match(inspectReason, /until_job="j9"/);
 	});
 
 	it("formats duration budget warning with percentage and formatted durations", () => {

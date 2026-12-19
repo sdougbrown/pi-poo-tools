@@ -23,6 +23,7 @@ interface FakeProcHandle {
 	command: string;
 	stdout: PassThrough;
 	stderr: PassThrough;
+	stdin: PassThrough;
 	kills: Array<{ pid: number; signal: NodeJS.Signals }>;
 	emitExit: (code: number | null, signal?: NodeJS.Signals | null) => void;
 	isAlive: () => boolean;
@@ -40,6 +41,7 @@ function createFakeProcessPort() {
 			const command = args[args.length - 1] ?? "";
 			const stdout = new PassThrough();
 			const stderr = new PassThrough();
+			const stdin = new PassThrough();
 			const kills: Array<{ pid: number; signal: NodeJS.Signals }> = [];
 			let alive = true;
 			let exitCb: ((code: number | null, signal: NodeJS.Signals | null) => void) | undefined;
@@ -57,6 +59,7 @@ function createFakeProcessPort() {
 				command,
 				stdout,
 				stderr,
+				stdin,
 				kills,
 				emitExit,
 				isAlive: () => alive,
@@ -68,7 +71,7 @@ function createFakeProcessPort() {
 				pid,
 				stdout,
 				stderr,
-				stdin: null,
+				stdin,
 				onExit(cb) {
 					exitCb = cb;
 				},
@@ -275,7 +278,7 @@ describe("pi-poo-tools integration", () => {
 			feedEntries: [],
 		});
 
-		assert.deepEqual([...harness.tools.keys()].sort(), ["bash", "jobs", "scripts", "subscribe_feed"]);
+		assert.deepEqual([...harness.tools.keys()].sort(), ["bash", "feeds", "jobs", "scripts"]);
 		assert.equal(formatStatusText({ bounded: 0, service: 0, feeds: 0 }), undefined);
 		assert.equal(formatStatusText({ bounded: 2, service: 1, feeds: 1 }), "poo: 2 jobs · 1 svc · 1 feed");
 	});
@@ -410,7 +413,7 @@ describe("pi-poo-tools integration", () => {
 		const blocked = await harness.callTool("bash", { command: "sleep 30" });
 		assert.equal(blocked.isError, true);
 		assert.match(blocked.text, /Refused sleep/);
-		assert.match(blocked.text, /subscribe_feed/);
+		assert.match(blocked.text, /feeds\(action="subscribe", feed="timer"/);
 
 		// Direct bash.execute (bypassing tool_call) is also blocked.
 		const bashTool = harness.tools.get("bash");
@@ -470,7 +473,8 @@ describe("pi-poo-tools integration", () => {
 		await harness.emit("session_start", { type: "session_start", reason: "startup" });
 
 		await harness.callTool("bash", { command: "long-job", background: true });
-		const sub = await harness.callTool("subscribe_feed", {
+		const sub = await harness.callTool("feeds", {
+			action: "subscribe",
 			feed: "timer",
 			scope: { schedule: "10m" },
 			once: true,
@@ -523,7 +527,12 @@ describe("pi-poo-tools integration", () => {
 		const list2 = await harness2.callTool("scripts", { action: "list" });
 		assert.match(list2.text, /emit-ping · r1/);
 
-		const sub = await harness2.callTool("subscribe_feed", { saved: "emit-ping", args: ["a"], once: true });
+		const sub = await harness2.callTool("feeds", {
+			action: "subscribe",
+			saved: "emit-ping",
+			args: ["a"],
+			once: true,
+		});
 		assert.equal(sub.isError, false);
 		fake2.spawned[0]!.stdout.write('{"text":"ping"}\n');
 		await new Promise((r) => setImmediate(r));
@@ -681,5 +690,192 @@ describe("pi-poo-tools integration", () => {
 		assert.equal(afterNew.text, "No saved scripts in this session.");
 
 		await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+	});
+
+	it("lists available optional feeds and built-in timer without draining events", async () => {
+		const dir = makeTempDir();
+		const harness = createMockHarness(dir);
+		const fake = createFakeProcessPort();
+		const ghCiEntry: FeedEntry = {
+			name: "gh-ci",
+			description: "GitHub CI status",
+			command: [process.execPath, "-e", "setInterval(() => {}, 10000)"],
+			env: {},
+			restart: false,
+			onIdle: "wake",
+			maxPending: 8,
+			optional: true,
+			scope: { repo: { type: "string" }, pr: { type: "string" } },
+			source: "test",
+		};
+		const prismEntry: FeedEntry = {
+			name: "prism",
+			description: "Code review feed",
+			command: [process.execPath, "-e", "setInterval(() => {}, 10000)"],
+			env: {},
+			restart: false,
+			onIdle: "hold",
+			maxPending: 8,
+			optional: true,
+			source: "test",
+		};
+		const runtime = createPooRuntime(harness.pi, {
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			processPort: fake.port,
+			spillDir: dir,
+			feedEntries: [ghCiEntry, prismEntry],
+		});
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+		try {
+			// Hold one event in EventBus to prove feeds(action="list") never drains it.
+			runtime.eventBus.enqueueFeed({
+				id: "feed:prism",
+				feedName: "prism",
+				timestamp: Date.now(),
+				content: '<feed name="prism">kept</feed>',
+				delivery: "followUp",
+				onIdle: "hold",
+			});
+
+			// Default action is "list".
+			const defaultList = await harness.callTool("feeds", {});
+			assert.equal(defaultList.isError, false);
+			assert.match(defaultList.text, /Active\/recent feeds:\n\(none\)/);
+			assert.match(defaultList.text, /gh-ci \(scope: pr, repo\) — GitHub CI status/);
+			assert.match(defaultList.text, /prism — Code review feed/);
+			assert.match(defaultList.text, /timer \(scope: schedule\)/);
+
+			// Repeated list is exempt from poll guard.
+			const repeatList = await harness.callTool("feeds", { action: "list" });
+			assert.equal(repeatList.isError, false);
+
+			// Held event is still queued for the next user turn.
+			const injected = await harness.emit("before_agent_start", {
+				type: "before_agent_start",
+				messageType: "user",
+				prompt: "check",
+				systemPrompt: "",
+				systemPromptOptions: {},
+			});
+			assert.ok((injected[0] as { message?: { content: string } } | undefined)?.message?.content.includes("kept"));
+		} finally {
+			await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+		}
+	});
+
+	it("subscribes, inspects (including last error and repeat-exempt), forwards input, and cancels feeds with status refresh", async () => {
+		const dir = makeTempDir();
+		const harness = createMockHarness(dir);
+		const fake = createFakeProcessPort();
+		createPooRuntime(harness.pi, {
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			processPort: fake.port,
+			spillDir: dir,
+			feedEntries: [],
+		});
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+		try {
+			// Subscribe ad-hoc feed with stdin input.
+			const sub = await harness.callTool("feeds", {
+				action: "subscribe",
+				command: "watch-events",
+				input: '{"text":"hello"}\n',
+				once: true,
+			});
+			assert.equal(sub.isError, false);
+			assert.equal(harness.statuses.get("poo"), "poo: 1 feed");
+			const adHocId = (sub.details as { id: string }).id;
+
+			const proc = fake.spawned[0]!;
+			const stdinChunks: string[] = [];
+			proc.stdin.on("data", (chunk: Buffer | string) => stdinChunks.push(chunk.toString("utf8")));
+			await new Promise((r) => setImmediate(r));
+			assert.equal(stdinChunks.join(""), '{"text":"hello"}\n');
+
+			// Emit malformed line to fault the feed and inspect last error.
+			proc.stdout.write("not-json\n");
+			await new Promise((r) => setImmediate(r));
+
+			const insp1 = await harness.callTool("feeds", { action: "inspect", id: adHocId });
+			const insp2 = await harness.callTool("feeds", { action: "inspect", id: adHocId });
+			assert.equal(insp1.isError, false);
+			assert.equal(insp2.isError, false);
+			assert.match(insp1.text, new RegExp(`feed: ${adHocId}`));
+			assert.match(insp1.text, /scope: ad-hoc/);
+			assert.match(insp1.text, /status: faulted/);
+			assert.match(insp1.text, /elapsed:/);
+			assert.match(insp1.text, /once: true/);
+			assert.match(insp1.text, /deliveries: 0\/1/);
+			assert.match(insp1.text, /wakes: 0/);
+			assert.match(insp1.text, /pending: 0/);
+			assert.match(insp1.text, /last error: malformed_output:/);
+			assert.match(insp1.text, /detail: command=watch-events/);
+			assert.equal(harness.statuses.get("poo"), undefined);
+
+			// Subscribe a live timer, list shows it, cancel removes it and refreshes status bar.
+			const timerSub = await harness.callTool("feeds", {
+				action: "subscribe",
+				feed: "timer",
+				scope: { schedule: "10m" },
+				once: true,
+			});
+			assert.equal(timerSub.isError, false);
+			assert.equal(harness.statuses.get("poo"), "poo: 1 feed");
+			const timerId = (timerSub.details as { id: string }).id;
+
+			const activeList = await harness.callTool("feeds", { action: "list" });
+			assert.equal(activeList.isError, false);
+			assert.ok(activeList.text.includes(timerId));
+
+			const cancelled = await harness.callTool("feeds", { action: "cancel", id: timerId });
+			assert.equal(cancelled.isError, false);
+			assert.match(cancelled.text, /Cancelled timer feed/);
+			assert.equal(harness.statuses.get("poo"), undefined);
+		} finally {
+			await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+		}
+	});
+
+	it("validates feeds tool parameters per action", async () => {
+		const dir = makeTempDir();
+		const harness = createMockHarness(dir);
+		const fake = createFakeProcessPort();
+		createPooRuntime(harness.pi, {
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			processPort: fake.port,
+			spillDir: dir,
+			feedEntries: [],
+		});
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+		try {
+			assert.equal((await harness.callTool("feeds", { action: "inspect" })).isError, true);
+			assert.equal((await harness.callTool("feeds", { action: "cancel" })).isError, true);
+			assert.equal((await harness.callTool("feeds", { action: "list", id: "f1" })).isError, true);
+			assert.equal((await harness.callTool("feeds", { action: "list", feed: "timer" })).isError, true);
+			assert.equal((await harness.callTool("feeds", { action: "inspect", id: "f1", feed: "timer" })).isError, true);
+			assert.equal((await harness.callTool("feeds", { action: "cancel", id: "f1", once: true })).isError, true);
+			assert.equal((await harness.callTool("feeds", { action: "subscribe", id: "f1", feed: "timer" })).isError, true);
+			assert.equal((await harness.callTool("feeds", { action: "subscribe" })).isError, true);
+			assert.equal(
+				(await harness.callTool("feeds", { action: "subscribe", feed: "timer", command: "echo {}" })).isError,
+				true,
+			);
+			assert.equal(
+				(await harness.callTool("feeds", { action: "subscribe", command: "echo {}", args: ["a"] })).isError,
+				true,
+			);
+			assert.equal(
+				(await harness.callTool("feeds", { action: "subscribe", feed: "timer", scope: { schedule: "1m" }, input: "x" }))
+					.isError,
+				true,
+			);
+			assert.equal(
+				(await harness.callTool("feeds", { action: "subscribe", command: "echo {}", scope: { k: "v" } })).isError,
+				true,
+			);
+			assert.equal((await harness.callTool("feeds", { action: "bogus" })).isError, true);
+		} finally {
+			await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+		}
 	});
 });

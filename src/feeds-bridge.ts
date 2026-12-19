@@ -61,6 +61,8 @@ export interface SubscribeFeedParams {
 	scope?: Record<string, string>;
 	once?: boolean;
 	untilJob?: string;
+	/** Stdin data passed to ad-hoc `command` / `saved` feeds. */
+	input?: string;
 	maxDeliveries?: number;
 	cwd?: string;
 	env?: NodeJS.ProcessEnv;
@@ -76,6 +78,53 @@ export interface AvailableConfiguredFeed {
 	optional: boolean;
 	description?: string;
 	scopeFields?: string[];
+}
+
+export function formatDuration(ms: number): string {
+	const safe = Math.max(0, Math.round(ms));
+	if (safe < 1000) return `${safe}ms`;
+	if (safe < 60_000) return `${(safe / 1000).toFixed(1)}s`;
+	const totalSeconds = Math.floor(safe / 1000);
+	const hours = Math.floor(totalSeconds / 3600);
+	const minutes = Math.floor((totalSeconds % 3600) / 60);
+	const seconds = totalSeconds % 60;
+	if (hours > 0) return `${hours}h${String(minutes).padStart(2, "0")}m`;
+	return `${minutes}m${String(seconds).padStart(2, "0")}s`;
+}
+
+export function formatFeedSummaryLine(feed: FeedSummary, nowMs: number): string {
+	const elapsed = feed.elapsedMs ?? (feed.startedAt !== undefined ? Math.max(0, nowMs - feed.startedAt) : undefined);
+	const parts = [feed.id, `feed(${feed.name})`, feed.scopeKind, feed.status];
+	if (feed.once) parts.push("once");
+	if (feed.untilJob) parts.push(`until_job=${feed.untilJob}`);
+	if (feed.summary) parts.push(feed.summary);
+	if (elapsed !== undefined) parts.push(formatDuration(elapsed));
+	return parts.join(" · ");
+}
+
+export function formatFeedInspectText(feed: FeedInspectInfo, nowMs: number): string {
+	const lines = [
+		`feed: ${feed.id}`,
+		`name: ${feed.name}`,
+		`scope: ${feed.scopeKind}`,
+		`status: ${feed.status}`,
+	];
+	const elapsed = feed.elapsedMs ?? (feed.startedAt !== undefined ? Math.max(0, nowMs - feed.startedAt) : undefined);
+	if (elapsed !== undefined) lines.push(`elapsed: ${formatDuration(elapsed)}`);
+	if (feed.once) lines.push("once: true");
+	if (feed.untilJob) lines.push(`until_job: ${feed.untilJob}`);
+	if (feed.deliveries !== undefined) {
+		const cap = feed.maxDeliveries !== undefined ? `/${feed.maxDeliveries}` : "";
+		lines.push(`deliveries: ${feed.deliveries}${cap}`);
+	}
+	if (feed.wakes !== undefined) {
+		const cap = feed.maxWakes !== undefined && feed.maxWakes > 0 ? `/${feed.maxWakes}` : "";
+		lines.push(`wakes: ${feed.wakes}${cap}`);
+	}
+	if (feed.pending !== undefined) lines.push(`pending: ${feed.pending}`);
+	if (feed.lastError) lines.push(`last error: ${feed.lastError}`);
+	if (feed.detail) lines.push(`detail: ${feed.detail}`);
+	return lines.join("\n");
 }
 
 interface ConfiguredMeta {
@@ -271,6 +320,43 @@ export class FeedsBridge implements FeedProvider {
 		}));
 	}
 
+	availableSubscribableFeeds(): AvailableConfiguredFeed[] {
+		const configured = this.availableConfiguredFeeds()
+			.filter((entry) => entry.optional)
+			.sort((a, b) => a.name.localeCompare(b.name));
+		configured.push({
+			name: "timer",
+			optional: true,
+			description: "Built-in timer (Go duration or 5-field cron)",
+			scopeFields: ["schedule"],
+		});
+		return configured;
+	}
+
+	listActiveAndRecent(): FeedSummary[] {
+		const summaries: FeedSummary[] = [];
+
+		if (this.runner) {
+			for (const row of this.runner.status()) {
+				const entry = this.entriesByName.get(row.name);
+				const meta = this.configuredMeta.get(row.id);
+				const isUnsubscribedTemplate =
+					entry?.optional === true && row.state === "stopped" && !row.id.includes("[") && meta?.startedAt === undefined;
+				if (!isUnsubscribedTemplate) {
+					summaries.push(this.configuredRowToSummary(row));
+				}
+			}
+		}
+		for (const timer of this.timers.values()) {
+			summaries.push(timer.getSummary());
+		}
+		for (const inst of this.adHoc.values()) {
+			summaries.push(this.adHocToSummary(inst));
+		}
+
+		return summaries;
+	}
+
 	activeSubscribedCount(): number {
 		let count = 0;
 		if (this.runner) {
@@ -460,16 +546,24 @@ export class FeedsBridge implements FeedProvider {
 			resolveExit,
 		};
 
+		const useStdinPipe = params.input !== undefined && params.input.length > 0;
 		let child: SpawnedProcess;
 		try {
 			child = this.processPort.spawn("bash", ["-c", command], {
 				cwd: params.cwd ?? this.defaultCwd,
 				env: params.env ?? this.defaultEnv ?? process.env,
 				detached: true,
-				stdio: ["ignore", "pipe", "pipe"],
+				stdio: [useStdinPipe ? "pipe" : "ignore", "pipe", "pipe"],
 			});
 		} catch (err) {
 			return { ok: false, message: `failed to spawn ad-hoc feed: ${err instanceof Error ? err.message : String(err)}` };
+		}
+
+		if (useStdinPipe && child.stdin !== null) {
+			child.stdin.on("error", () => {
+				// Ignore EPIPE if child exits before reading stdin.
+			});
+			child.stdin.end(params.input);
 		}
 
 		inst.child = child;

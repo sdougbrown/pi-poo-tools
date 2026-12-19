@@ -6,6 +6,7 @@ import { Type } from "typebox";
 import { runBash, type RunningBashHandle } from "./bash-runner.ts";
 import {
 	BASH_PROMPT_GUIDELINES,
+	FEEDS_PROMPT_GUIDELINES,
 	formatAutoPromotedText,
 	formatDurationBudgetWarning,
 	formatDuplicateJobText,
@@ -13,7 +14,6 @@ import {
 	formatStartedJobText,
 	JOBS_PROMPT_GUIDELINES,
 	SCRIPTS_PROMPT_GUIDELINES,
-	SUBSCRIBE_FEED_PROMPT_GUIDELINES,
 } from "./coaching.ts";
 import {
 	EVENT_CUSTOM_TYPE,
@@ -22,7 +22,7 @@ import {
 	type EventDeliveryDetails,
 	type EventDeliveryOptions,
 } from "./event-bus.ts";
-import { FeedsBridge } from "./feeds-bridge.ts";
+import { FeedsBridge, formatFeedInspectText, formatFeedSummaryLine } from "./feeds-bridge.ts";
 import { JobManager } from "./job-manager.ts";
 import { buildScriptCommand, ScriptStore } from "./scripts-store.ts";
 import { checkSleepOrNoop, classifyBashLaunch } from "./shell-guard.ts";
@@ -533,91 +533,259 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		},
 	});
 
-	// 3. subscribe_feed (configured agent-feeds, built-in timer, ad-hoc bash JSON-lines)
+	// 3. feeds (list/inspect/subscribe/cancel configured agent-feeds, built-in timer, ad-hoc bash JSON-lines)
 	pi.registerTool({
-		name: "subscribe_feed",
-		label: "subscribe_feed",
+		name: "feeds",
+		label: "feeds",
 		description:
-			"Subscribe to a configured feed, the built-in `timer` feed (`scope: { schedule: \"10m\" }`), or an ad-hoc bash JSON-lines feed (`command` or `saved`). Provide exactly one of `feed`, `command`, or `saved`.",
-		promptSnippet: "Subscribe to configured feeds, timers, or ad-hoc JSON-lines bash feeds",
-		promptGuidelines: SUBSCRIBE_FEED_PROMPT_GUIDELINES,
+			"List, inspect, subscribe to, or cancel event-driven feeds (configured manifest feeds, built-in `timer`, or ad-hoc JSON-lines bash feeds via `command`/`saved`). Defaults to `action: \"list\"`, which shows active/recent feeds plus available optional feeds and their scope fields.",
+		promptSnippet: "List, inspect, subscribe to, or cancel feeds, timers, and ad-hoc JSON-lines bash feeds",
+		promptGuidelines: FEEDS_PROMPT_GUIDELINES,
 		parameters: Type.Object(
 			{
-				feed: Type.Optional(Type.String({ description: "Configured feed name or built-in \"timer\"" })),
-				scope: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Feed scope fields (e.g. schedule)" })),
-				once: Type.Optional(Type.Boolean({ description: "Stop automatically after the first delivered event" })),
-				until_job: Type.Optional(Type.String({ description: "Auto-stop when this job ID ends (e.g. j1)" })),
-				command: Type.Optional(Type.String({ description: "Ad-hoc bash command emitting one JSON record per stdout line" })),
-				saved: Type.Optional(Type.String({ description: "Saved session script name for an ad-hoc feed" })),
-				args: Type.Optional(Type.Array(Type.String(), { description: "Positional args for saved script" })),
-				input: Type.Optional(Type.String({ description: "Reserved optional input note for saved script" })),
+				action: Type.Optional(
+					Type.Union([
+						Type.Literal("list"),
+						Type.Literal("inspect"),
+						Type.Literal("subscribe"),
+						Type.Literal("cancel"),
+					]),
+				),
+				id: Type.Optional(Type.String({ description: "Feed instance ID (required for inspect/cancel)" })),
+				feed: Type.Optional(Type.String({ description: "Configured feed name or built-in \"timer\" (for subscribe)" })),
+				scope: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Feed scope key/value pairs (for subscribe)" })),
+				once: Type.Optional(Type.Boolean({ description: "Auto-stop after the first delivered event (for subscribe)" })),
+				until_job: Type.Optional(Type.String({ description: "Auto-stop when this job ID ends (for subscribe, e.g. j1)" })),
+				command: Type.Optional(Type.String({ description: "Ad-hoc bash JSON-lines feed command (for subscribe)" })),
+				saved: Type.Optional(Type.String({ description: "Saved session script name for an ad-hoc feed (for subscribe)" })),
+				args: Type.Optional(Type.Array(Type.String(), { description: "Positional args for saved script (for subscribe)" })),
+				input: Type.Optional(Type.String({ description: "Stdin data for saved/command ad-hoc feed (for subscribe)" })),
 			},
 			{ additionalProperties: false },
 		),
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			lastCtx = ctx;
-			const sources = [
-				params.feed !== undefined && params.feed.length > 0 ? "feed" : null,
-				params.command !== undefined && params.command.length > 0 ? "command" : null,
-				params.saved !== undefined && params.saved.length > 0 ? "saved" : null,
-			].filter((s) => s !== null);
-			if (sources.length !== 1) {
-				return {
-					content: [{ type: "text", text: "Provide exactly one of `feed`, `command`, or `saved`." }],
-					isError: true,
-					details: undefined,
-				};
-			}
+			const rawAction = (params.action as string | undefined) ?? "list";
+			const hasSubscribeArgs =
+				params.feed !== undefined ||
+				params.scope !== undefined ||
+				params.once !== undefined ||
+				params.until_job !== undefined ||
+				params.command !== undefined ||
+				params.saved !== undefined ||
+				params.args !== undefined ||
+				params.input !== undefined;
 
-			let command: string | undefined = params.command;
-			let label: string | undefined;
-			if (params.saved !== undefined && params.saved.length > 0) {
-				const resolved = scriptStore.resolve(params.saved);
-				if (!resolved) {
+			switch (rawAction) {
+				case "list": {
+					if (params.id !== undefined) {
+						return {
+							content: [{ type: "text", text: 'feeds: action "list" does not accept "id".' }],
+							isError: true,
+							details: undefined,
+						};
+					}
+					if (hasSubscribeArgs) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: 'feeds: action "list" does not accept subscribe parameters (feed, scope, once, until_job, command, saved, args, input).',
+								},
+							],
+							isError: true,
+							details: undefined,
+						};
+					}
+					const nowMs = now();
+					const activeFeeds = feedsBridge.listActiveAndRecent();
+					const available = feedsBridge.availableSubscribableFeeds();
+					const sections: string[] = [];
+					if (activeFeeds.length === 0) {
+						sections.push("Active/recent feeds:\n(none)");
+					} else {
+						sections.push(`Active/recent feeds:\n${activeFeeds.map((f) => formatFeedSummaryLine(f, nowMs)).join("\n")}`);
+					}
+					const availableLines = available.map((entry) => {
+						const scopePart = entry.scopeFields && entry.scopeFields.length > 0 ? ` (scope: ${entry.scopeFields.join(", ")})` : "";
+						const descPart = entry.description ? ` — ${entry.description}` : "";
+						return `${entry.name}${scopePart}${descPart}`;
+					});
+					sections.push(`Available feeds to subscribe:\n${availableLines.join("\n")}`);
 					return {
-						content: [{ type: "text", text: `Unknown saved script "${params.saved}".` }],
+						content: [{ type: "text", text: sections.join("\n\n") }],
+						details: { action: "list", feeds: activeFeeds, available },
+					};
+				}
+				case "inspect": {
+					if (hasSubscribeArgs) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: 'feeds: action "inspect" only accepts "id".',
+								},
+							],
+							isError: true,
+							details: undefined,
+						};
+					}
+					const id = params.id?.trim();
+					if (!id) {
+						return {
+							content: [{ type: "text", text: 'feeds: action "inspect" requires a non-empty "id".' }],
+							isError: true,
+							details: undefined,
+						};
+					}
+					const info = feedsBridge.inspect(id);
+					if (!info) {
+						return {
+							content: [{ type: "text", text: `feeds: unknown feed "${id}".` }],
+							isError: true,
+							details: undefined,
+						};
+					}
+					return {
+						content: [{ type: "text", text: formatFeedInspectText(info, now()) }],
+						details: { action: "inspect", feed: info },
+					};
+				}
+				case "cancel": {
+					if (hasSubscribeArgs) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: 'feeds: action "cancel" only accepts "id".',
+								},
+							],
+							isError: true,
+							details: undefined,
+						};
+					}
+					const id = params.id?.trim();
+					if (!id) {
+						return {
+							content: [{ type: "text", text: 'feeds: action "cancel" requires a non-empty "id".' }],
+							isError: true,
+							details: undefined,
+						};
+					}
+					const res = await feedsBridge.cancel(id);
+					refreshStatus();
+					return {
+						content: [{ type: "text", text: res.message }],
+						...(res.ok ? {} : { isError: true }),
+						details: { action: "cancel", id, ok: res.ok },
+					};
+				}
+				case "subscribe": {
+					if (params.id !== undefined) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: 'feeds: action "subscribe" does not accept "id" (use "feed" to name a configured/built-in feed, or "command"/"saved" for an ad-hoc feed).',
+								},
+							],
+							isError: true,
+							details: undefined,
+						};
+					}
+					const hasFeed = params.feed !== undefined && params.feed.trim().length > 0;
+					const hasCommand = params.command !== undefined && params.command.trim().length > 0;
+					const hasSaved = params.saved !== undefined && params.saved.trim().length > 0;
+					const sources = [hasFeed ? "feed" : null, hasCommand ? "command" : null, hasSaved ? "saved" : null].filter(
+						(s) => s !== null,
+					);
+					if (sources.length !== 1) {
+						return {
+							content: [{ type: "text", text: "Provide exactly one of `feed`, `command`, or `saved`." }],
+							isError: true,
+							details: undefined,
+						};
+					}
+					if (params.args !== undefined && !hasSaved) {
+						return {
+							content: [{ type: "text", text: 'feeds: "args" is only valid with "saved".' }],
+							isError: true,
+							details: undefined,
+						};
+					}
+					if (params.input !== undefined && hasFeed) {
+						return {
+							content: [{ type: "text", text: 'feeds: "input" is only valid with "command" or "saved".' }],
+							isError: true,
+							details: undefined,
+						};
+					}
+					if (params.scope !== undefined && !hasFeed) {
+						return {
+							content: [{ type: "text", text: 'feeds: "scope" is only valid with "feed".' }],
+							isError: true,
+							details: undefined,
+						};
+					}
+
+					let command: string | undefined = params.command;
+					let label: string | undefined;
+					if (hasSaved) {
+						const resolved = scriptStore.resolve(params.saved!);
+						if (!resolved) {
+							return {
+								content: [{ type: "text", text: `Unknown saved script "${params.saved}".` }],
+								isError: true,
+								details: undefined,
+							};
+						}
+						command = buildScriptCommand(resolved, params.args).command;
+						label = `${resolved.name}@r${resolved.revision}`;
+					}
+
+					const sub = feedsBridge.subscribe({
+						feed: params.feed,
+						command,
+						label,
+						scope: params.scope,
+						once: params.once,
+						untilJob: params.until_job,
+						input: params.input,
+						cwd: ctx.cwd,
+						env: process.env,
+					});
+					refreshStatus();
+
+					if (!sub.ok) {
+						return {
+							content: [{ type: "text", text: sub.message }],
+							isError: true,
+							details: undefined,
+						};
+					}
+
+					const extras: string[] = [];
+					if (params.once) extras.push("once: stops after first delivery");
+					if (params.until_job) extras.push(`until_job: auto-stops when ${params.until_job} ends`);
+					const suffix = extras.length > 0 ? ` (${extras.join("; ")})` : "";
+					return {
+						content: [{ type: "text", text: `Subscribed ${sub.scopeKind} feed ${sub.id}${suffix}.` }],
+						details: { action: "subscribe", id: sub.id, scopeKind: sub.scopeKind, existing: sub.existing === true },
+					};
+				}
+				default:
+					return {
+						content: [
+							{
+								type: "text",
+								text: `feeds: unknown action ${JSON.stringify(rawAction)}; expected one of list, inspect, subscribe, cancel.`,
+							},
+						],
 						isError: true,
 						details: undefined,
 					};
-				}
-				command = buildScriptCommand(resolved, params.args).command;
-				label = `${resolved.name}@r${resolved.revision}`;
 			}
-
-			const sub = feedsBridge.subscribe({
-				feed: params.feed,
-				command,
-				label,
-				scope: params.scope,
-				once: params.once,
-				untilJob: params.until_job,
-				cwd: ctx.cwd,
-				env: process.env,
-			});
-			refreshStatus();
-
-			if (!sub.ok) {
-				const available = feedsBridge.availableConfiguredFeeds().map((f) => f.name);
-				const catalogHint =
-					params.feed !== undefined && params.feed !== "timer" && available.length > 0
-						? ` Available configured feeds: ${available.join(", ")}.`
-						: "";
-				return {
-					content: [{ type: "text", text: `${sub.message}${catalogHint}` }],
-					isError: true,
-					details: undefined,
-				};
-			}
-
-			const extras: string[] = [];
-			if (params.once) extras.push("once: stops after first delivery");
-			if (params.until_job) extras.push(`until_job: auto-stops when ${params.until_job} ends`);
-			const suffix = extras.length > 0 ? ` (${extras.join("; ")})` : "";
-			return {
-				content: [{ type: "text", text: `Subscribed ${sub.scopeKind} feed ${sub.id}${suffix}.` }],
-				details: { id: sub.id, scopeKind: sub.scopeKind, existing: sub.existing === true },
-			};
 		},
 	});
 

@@ -529,4 +529,48 @@ describe("FeedsBridge — validation, timers, ad-hoc feeds, and cap", () => {
 			await bridge.stop();
 		}
 	});
+
+	it("pipes input to stdin for ad-hoc feeds and filters unsubscribed optional templates in listActiveAndRecent", async () => {
+		const items: FeedQueueItem[] = [];
+		const bridge = new FeedsBridge({
+			onFeedItem: (item) => {
+				items.push(item);
+				return true;
+			},
+		});
+		const optionalEntry: FeedEntry = {
+			name: "gh-ci",
+			description: "GitHub CI watch",
+			command: [process.execPath, "-e", "setInterval(() => {}, 10000)"],
+			env: {},
+			restart: false,
+			onIdle: "wake",
+			maxPending: 4,
+			optional: true,
+			scope: { pr: { type: "string" }, repo: { type: "string" } },
+			source: "test",
+		};
+
+		await bridge.start({ entries: [optionalEntry] });
+		try {
+			assert.equal(bridge.listActiveAndRecent().length, 0);
+			const available = bridge.availableSubscribableFeeds();
+			assert.deepEqual(
+				available.map((entry) => ({ name: entry.name, scopeFields: entry.scopeFields })),
+				[
+					{ name: "gh-ci", scopeFields: ["pr", "repo"] },
+					{ name: "timer", scopeFields: ["schedule"] },
+				],
+			);
+
+			const sub = bridge.subscribe({ command: "cat", input: '{"text":"from-stdin"}\n', once: true });
+			assert.equal(sub.ok, true);
+			if (!sub.ok) return;
+			await waitFor(() => items.length === 1);
+			assert.equal(items[0]!.content, '<feed name="ad-hoc-1">from-stdin</feed>');
+			assert.equal(bridge.listActiveAndRecent().length, 1);
+		} finally {
+			await bridge.stop();
+		}
+	});
 });

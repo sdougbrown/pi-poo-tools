@@ -16,15 +16,16 @@ export const JOBS_PROMPT_GUIDELINES: string[] = [
 	"Service jobs do not keep the run open; inspect them to check readiness, and detach promotes a service to an OS PID that survives session close.",
 ];
 
-export const SUBSCRIBE_FEED_PROMPT_GUIDELINES: string[] = [
-	"Use subscribe_feed for event-driven watches, configured agent-feeds sources, or ad-hoc JSON-lines bash feeds (one JSON object with text per stdout line).",
-	'For a check-in while a job runs, subscribe to the built-in timer feed: {"feed":"timer","scope":{"schedule":"10m"},"once":true,"until_job":"j3"}. If j3 ends first, the timer stops automatically; do not cancel it.',
+export const FEEDS_PROMPT_GUIDELINES: string[] = [
+	"Use feeds (action: list | inspect | subscribe | cancel) for event-driven watches, configured agent-feeds sources, or ad-hoc JSON-lines bash feeds (one JSON object with text per stdout line). Call feeds(action=\"list\") to discover available optional feeds and scope fields.",
+	'For a check-in while a job runs, call feeds(action="subscribe", feed="timer", scope={"schedule":"10m"}, once=true, until_job="j3"). If j3 ends first, the timer stops automatically; do not cancel it.',
+	'Use feeds(action="inspect", id="...") to check feed status and errors, and feeds(action="cancel", id="...") to stop an active subscription.',
 	"There is no feeds_check tool — held feeds coalesce automatically on the next wake or user turn.",
 ];
 
 export const SCRIPTS_PROMPT_GUIDELINES: string[] = [
 	"Use scripts to save, list, inspect, or remove named versioned bash scripts for this session.",
-	"Pass saved to bash or subscribe_feed to run a saved script; each launch pins the resolved revision.",
+	'Pass saved to bash or feeds(action="subscribe", ...) to run a saved script; each launch pins the resolved revision.',
 ];
 
 function formatDuration(ms: number): string {
@@ -68,21 +69,21 @@ export function formatRunningJobsHint(runningIds: string[]): string {
 	if (runningIds.length === 0) return "";
 	const list = formatIds(runningIds);
 	const first = runningIds[0] ?? "j1";
-	return `Running jobs (${list}) keep going after this turn ends; end your turn to wait instead of sleeping or polling. Need a check-in? Call subscribe_feed with {"feed":"timer","scope":{"schedule":"10m"},"once":true,"until_job":"${first}"}.`;
+	return `Running jobs (${list}) keep going after this turn ends; end your turn to wait instead of sleeping or polling. Need a check-in? Call feeds(action="subscribe", feed="timer", scope={"schedule":"10m"}, once=true, until_job="${first}").`;
 }
 
 export function formatSleepBlockedReason(kind: "sleep" | "noop", detail: string, runningIds: string[]): string {
 	const label = kind === "sleep" ? "sleep" : "no-op";
 	const running = runningIds.length > 0 ? ` while jobs (${formatIds(runningIds)}) are running` : "";
 	const targetJob = runningIds[0] ?? "j1";
-	return `Refused ${label} (${detail})${running}. Ending your turn waits without blocking — results arrive as a message and start your next turn. If you want a timed check-in, use subscribe_feed with {"feed":"timer","scope":{"schedule":"10m"},"once":true,"until_job":"${targetJob}"}.`;
+	return `Refused ${label} (${detail})${running}. Ending your turn waits without blocking — results arrive as a message and start your next turn. If you want a timed check-in, call feeds(action="subscribe", feed="timer", scope={"schedule":"10m"}, once=true, until_job="${targetJob}").`;
 }
 
 export function formatRepeatPollBlockedReason(action: "list" | "inspect", jobId?: string): string {
 	if (action === "inspect") {
 		const target = jobId !== undefined && jobId.length > 0 ? ` for ${jobId}` : "";
 		const untilJob = jobId !== undefined && jobId.length > 0 ? jobId : "j1";
-		return `Refused repeated jobs(action="inspect")${target} with unchanged output. Bounded job results arrive automatically when the job finishes — end your turn to wait, or use subscribe_feed with {"feed":"timer","scope":{"schedule":"10m"},"once":true,"until_job":"${untilJob}"} for a check-in.`;
+		return `Refused repeated jobs(action="inspect")${target} with unchanged output. Bounded job results arrive automatically when the job finishes — end your turn to wait, or call feeds(action="subscribe", feed="timer", scope={"schedule":"10m"}, once=true, until_job="${untilJob}") for a check-in.`;
 	}
 	return `Refused repeated jobs(action="list") with unchanged running jobs. End your turn to wait — job results arrive automatically as messages and start your next turn.`;
 }

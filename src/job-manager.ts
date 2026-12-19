@@ -1,3 +1,4 @@
+import { formatDuration, formatFeedInspectText, formatFeedSummaryLine } from "./feeds-bridge.ts";
 import { readBoundedTail } from "./output.ts";
 import {
 	TAIL_MAX_BYTES,
@@ -122,24 +123,12 @@ function summarizeJob(record: JobRecord): string {
 	return `${singleLine.slice(0, 77)}...`;
 }
 
-function formatDuration(ms: number): string {
-	const safe = Math.max(0, Math.round(ms));
-	if (safe < 1000) return `${safe}ms`;
-	if (safe < 60_000) return `${(safe / 1000).toFixed(1)}s`;
-	const totalSeconds = Math.floor(safe / 1000);
-	const hours = Math.floor(totalSeconds / 3600);
-	const minutes = Math.floor((totalSeconds % 3600) / 60);
-	const seconds = totalSeconds % 60;
-	if (hours > 0) return `${hours}h${String(minutes).padStart(2, "0")}m`;
-	return `${minutes}m${String(seconds).padStart(2, "0")}s`;
-}
-
 function formatWaitAdvice(runningIds: string[]): string {
 	if (runningIds.length === 1) {
 		const id = runningIds[0];
-		return `${END_TURN_WAITS_TEXT}: continue independent work, or end your turn and ${id}'s result will arrive automatically and start your next turn. To stop a job, use jobs with action "cancel". For a timed check-in before ${id} finishes, subscribe the timer feed with once: true and until_job: "${id}" and end your turn.`;
+		return `${END_TURN_WAITS_TEXT}: continue independent work, or end your turn and ${id}'s result will arrive automatically and start your next turn. To stop a job, use jobs with action "cancel". For a timed check-in before ${id} finishes, call feeds(action="subscribe", feed="timer", scope={"schedule":"10m"}, once=true, until_job="${id}") and end your turn.`;
 	}
-	return `${END_TURN_WAITS_TEXT}: continue independent work, or end your turn and each job's result will arrive automatically and start your next turn. To stop a job, use jobs with action "cancel". For a timed check-in before a job finishes, subscribe the timer feed with once: true and until_job and end your turn.`;
+	return `${END_TURN_WAITS_TEXT}: continue independent work, or end your turn and each job's result will arrive automatically and start your next turn. To stop a job, use jobs with action "cancel". For a timed check-in before a job finishes, call feeds(action="subscribe", feed="timer", scope={"schedule":"10m"}, once=true, until_job="...") and end your turn.`;
 }
 
 function unrefTimer(handle: ReturnType<typeof setTimeout>): void {
@@ -523,13 +512,7 @@ export class JobManager {
 			lines.push(`${job.id} · ${job.tool} · ${job.kind} · ${statusLabel} · ${summarizeJob(job)} · ${formatDuration(elapsed)}`);
 		}
 		for (const feed of feeds) {
-			const elapsed = feed.elapsedMs ?? (feed.startedAt !== undefined ? Math.max(0, now - feed.startedAt) : undefined);
-			const parts = [feed.id, `feed(${feed.name})`, feed.scopeKind, feed.status];
-			if (feed.once) parts.push("once");
-			if (feed.untilJob) parts.push(`until_job=${feed.untilJob}`);
-			if (feed.summary) parts.push(feed.summary);
-			if (elapsed !== undefined) parts.push(formatDuration(elapsed));
-			lines.push(parts.join(" · "));
+			lines.push(formatFeedSummaryLine(feed, now));
 		}
 		if (blockingIds.length > 0) {
 			lines.push(RUNNING_JOBS_HINT_TEXT);
@@ -662,29 +645,8 @@ export class JobManager {
 	}
 
 	private formatFeedInspect(feed: FeedInspectInfo): JobActionResult {
-		const lines = [
-			`feed: ${feed.id}`,
-			`name: ${feed.name}`,
-			`scope: ${feed.scopeKind}`,
-			`status: ${feed.status}`,
-		];
-		const elapsed = feed.elapsedMs ?? (feed.startedAt !== undefined ? Math.max(0, this.now() - feed.startedAt) : undefined);
-		if (elapsed !== undefined) lines.push(`elapsed: ${formatDuration(elapsed)}`);
-		if (feed.once) lines.push("once: true");
-		if (feed.untilJob) lines.push(`until_job: ${feed.untilJob}`);
-		if (feed.deliveries !== undefined) {
-			const cap = feed.maxDeliveries !== undefined ? `/${feed.maxDeliveries}` : "";
-			lines.push(`deliveries: ${feed.deliveries}${cap}`);
-		}
-		if (feed.wakes !== undefined) {
-			const cap = feed.maxWakes !== undefined && feed.maxWakes > 0 ? `/${feed.maxWakes}` : "";
-			lines.push(`wakes: ${feed.wakes}${cap}`);
-		}
-		if (feed.pending !== undefined) lines.push(`pending: ${feed.pending}`);
-		if (feed.lastError) lines.push(`last error: ${feed.lastError}`);
-		if (feed.detail) lines.push(`detail: ${feed.detail}`);
 		return {
-			text: lines.join("\n"),
+			text: formatFeedInspectText(feed, this.now()),
 			details: { action: "inspect", feed },
 		};
 	}

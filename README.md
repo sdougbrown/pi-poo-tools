@@ -22,8 +22,8 @@ pi -e ./src/index.ts
 |---|---|
 | `bash` | Runs shell commands or saved scripts (`saved`). Foreground calls auto-promote to background jobs after `PI_POO_AUTO_BG_MS` (default `120s`). Supports `background: true`, trailing `&`, and session services (`nohup ... &` / `setsid ... &`). Uses `oppi` `SIGINT`-group → `SIGKILL` teardown, file-backed stdio, `\r` progress-bar stripping, and 1/3-head + 2/3-tail truncation with `grep -n` / `sed -n` spill pointers. |
 | `jobs` | Unified management across bounded jobs, services, and feeds: `action: "list" \| "inspect" \| "cancel" \| "detach"`. Bounded live-job polls are guarded against unchanged repeat calls; services and ended jobs are exempt. |
-| `subscribe_feed` | Subscribes to configured `@dougbots/agent-feeds-core` manifest feeds, the built-in `timer` feed (`scope: { schedule: "10m" }`, Go duration or 5-field cron), or ad-hoc JSON-lines bash feeds (`command` or `saved`). Supports `once: true` and `until_job: "j1"`. |
-| `scripts` | Manages named, versioned bash scripts in the session (`list`, `save`, `inspect`, `remove`). Launches from `bash` or `subscribe_feed` pin the resolved revision. Persisted across session resume via `pi.appendEntry`. |
+| `feeds` | Unified feed tool (`action: "list" \| "inspect" \| "subscribe" \| "cancel"`, defaults to `"list"`). `list` shows active/recent feeds plus available optional manifest feeds (with scope fields & descriptions) and built-in `timer (scope: schedule)`. `subscribe` connects configured feeds, built-in `timer` (`scope: { schedule: "10m" }`, Go duration or 5-field cron), or ad-hoc JSON-lines bash feeds (`command` or `saved`, optional `args`/`input`), with `once: true` and `until_job: "j1"`. `inspect` shows status, counters, `last error`, and detail (exempt from repeat-poll refusal). `cancel` stops an active subscription by `id`. |
+| `scripts` | Manages named, versioned bash scripts in the session (`list`, `save`, `inspect`, `remove`). Launches from `bash` or `feeds` pin the resolved revision. Persisted across session resume via `pi.appendEntry`. |
 
 There is no `feeds_check` tool — `on_idle: "hold"` feeds coalesce automatically into the next idle wake or user turn via `before_agent_start`.
 
@@ -35,7 +35,7 @@ There is no `feeds_check` tool — `on_idle: "hold"` feeds coalesce automaticall
 ## Guardrails & Coaching
 
 - **Sleep / no-op guard**: while bounded jobs are running, `tool_call` blocks leading foreground `sleep >= PI_POO_SLEEP_THRESHOLD_S` (default `15s`) and standalone no-ops (`true`, `:`, literal `echo`/`printf`), coaching the model to end its turn or subscribe to a `timer` check-in.
-- **Repeated-poll guard**: consecutive unchanged `jobs(action="list")` or bounded live `jobs(action="inspect")` calls are refused until another tool call or turn boundary occurs.
+- **Repeated-poll guard**: consecutive unchanged `jobs(action="list")` or bounded live `jobs(action="inspect")` calls are refused until another tool call or turn boundary occurs. `feeds(action="list")` and `feeds(action="inspect")` are exempt and never drain events.
 - **Coalesced event delivery**: job completions and feed events flow through one ordered queue with `steer` / `followUp` delivery, settling deferral, and `on_idle` hold/wake semantics.
 
 ## Configuration
