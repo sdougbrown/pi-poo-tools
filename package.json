@@ -8,7 +8,16 @@
     "pi",
     "pi-extension"
   ],
+  "author": "Doug Brown",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sdougbrown/pi-poo-tools.git"
+  },
+  "homepage": "https://github.com/sdougbrown/pi-poo-tools#readme",
+  "bugs": {
+    "url": "https://github.com/sdougbrown/pi-poo-tools/issues"
+  },
   "engines": {
     "node": ">=22.19.0"
   },
@@ -22,7 +31,8 @@
   },
   "files": [
     "src",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",

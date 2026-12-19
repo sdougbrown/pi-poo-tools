@@ -1,0 +1,103 @@
+name: Publish
+
+on:
+  workflow_run:
+    workflows: [Test]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  detect-version-change:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.version.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Detect package version change
+        id: version
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          MANUAL_DISPATCH: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          node <<'NODE' >> "$GITHUB_OUTPUT"
+          const { execFileSync } = require('node:child_process');
+          const fs = require('node:fs');
+
+          if (process.env.MANUAL_DISPATCH === 'true') {
+            console.log('changed=true');
+            process.exit(0);
+          }
+
+          const head = process.env.HEAD_SHA;
+          const before = (() => {
+            if (!head) return null;
+            try {
+              return execFileSync('git', ['rev-parse', `${head}^1`], { encoding: 'utf8' }).trim();
+            } catch {
+              return null;
+            }
+          })();
+          const isZeroSha = !before || /^0+$/.test(before);
+
+          const current = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
+          const previous = (() => {
+            if (isZeroSha) return null;
+            try {
+              return JSON.parse(
+                execFileSync('git', ['show', `${before}:package.json`], { encoding: 'utf8' })
+              ).version;
+            } catch {
+              return null;
+            }
+          })();
+
+          console.log(`changed=${previous === null || current !== previous}`);
+          NODE
+
+  publish:
+    needs: [detect-version-change]
+    if: needs.detect-version-change.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    environment: npm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Upgrade npm for Trusted Publishing
+        run: |
+          npm install -g npm@latest
+          npm --version
+
+      - name: Publish @dougbots/pi-poo-tools
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          PKG=$(node -p "require('./package.json').name")
+          TAG="latest"
+          if echo "$VERSION" | grep -q "-"; then TAG="alpha"; fi
+          if npm show "$PKG@$VERSION" version > /dev/null 2>&1; then
+            echo "$PKG@$VERSION already published, skipping"
+          else
+            npm publish --provenance --access public --tag "$TAG"
+          fi

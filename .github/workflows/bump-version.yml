@@ -1,0 +1,74 @@
+name: Bump version
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump_option:
+        description: 'Select version bump type'
+        required: true
+        type: choice
+        options:
+          - Bump patch version
+          - Bump minor version
+        default: Bump patch version
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump-version:
+    name: Bump version and open PR
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Determine bump type
+        id: bump
+        env:
+          BUMP_OPTION: ${{ github.event.inputs.bump_option }}
+        run: |
+          if [ "$BUMP_OPTION" = "Bump minor version" ]; then
+            echo "bump_type=minor" >> "$GITHUB_OUTPUT"
+          else
+            echo "bump_type=patch" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Bump package version
+        id: versioning
+        env:
+          BUMP_TYPE: ${{ steps.bump.outputs.bump_type }}
+        run: |
+          npm version "$BUMP_TYPE" --no-git-tag-version
+          NEW_VERSION=$(node -p "require('./package.json').version")
+          {
+            echo "version=${NEW_VERSION}"
+            echo "branch_name=version/v${NEW_VERSION}"
+            echo "commit_message=🌱 bump: v${NEW_VERSION}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create pull request
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          commit-message: "${{ steps.versioning.outputs.commit_message }}"
+          committer: "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>"
+          author: "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>"
+          title: "${{ steps.versioning.outputs.commit_message }}"
+          body: |
+            This PR was created automatically by the **Bump version** workflow.
+
+            - Bump type: ${{ steps.bump.outputs.bump_type }}
+            - Package: v${{ steps.versioning.outputs.version }}
+          branch: ${{ steps.versioning.outputs.branch_name }}
+          base: main
+          draft: true
