@@ -1,0 +1,672 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { afterEach, describe, it } from "node:test";
+import type { FeedEntry } from "@dougbots/agent-feeds-core";
+import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { createPooRuntime } from "../src/index.ts";
+import { loadConfig, type ProcessPort, type SpawnedProcess } from "../src/types.ts";
+import { formatStatusText } from "../src/ui.ts";
+
+interface SentMessage {
+	customType: string;
+	content: string;
+	display: boolean;
+	details: unknown;
+	options: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" } | undefined;
+}
+
+interface FakeProcHandle {
+	pid: number;
+	command: string;
+	stdout: PassThrough;
+	stderr: PassThrough;
+	kills: Array<{ pid: number; signal: NodeJS.Signals }>;
+	emitExit: (code: number | null, signal?: NodeJS.Signals | null) => void;
+	isAlive: () => boolean;
+}
+
+function createFakeProcessPort() {
+	let nextPid = 1000;
+	let nowMs = 10_000;
+	const spawned: FakeProcHandle[] = [];
+	const byPid = new Map<number, FakeProcHandle>();
+
+	const port: ProcessPort = {
+		spawn(_cmd, args) {
+			const pid = nextPid++;
+			const command = args[args.length - 1] ?? "";
+			const stdout = new PassThrough();
+			const stderr = new PassThrough();
+			const kills: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+			let alive = true;
+			let exitCb: ((code: number | null, signal: NodeJS.Signals | null) => void) | undefined;
+
+			const emitExit = (code: number | null, signal: NodeJS.Signals | null = null) => {
+				if (!alive) return;
+				alive = false;
+				stdout.end();
+				stderr.end();
+				exitCb?.(code, signal);
+			};
+
+			const handle: FakeProcHandle = {
+				pid,
+				command,
+				stdout,
+				stderr,
+				kills,
+				emitExit,
+				isAlive: () => alive,
+			};
+			spawned.push(handle);
+			byPid.set(pid, handle);
+
+			const proc: SpawnedProcess = {
+				pid,
+				stdout,
+				stderr,
+				stdin: null,
+				onExit(cb) {
+					exitCb = cb;
+				},
+				onError() {
+					// unused in happy-path fake
+				},
+				kill(signal = "SIGTERM") {
+					kills.push({ pid, signal });
+					emitExit(null, signal);
+					return true;
+				},
+			};
+			return proc;
+		},
+		kill(targetPid, signal) {
+			const realPid = targetPid < 0 ? -targetPid : targetPid;
+			const handle = byPid.get(realPid);
+			if (!handle || !handle.isAlive()) {
+				const err = new Error("ESRCH") as NodeJS.ErrnoException;
+				err.code = "ESRCH";
+				throw err;
+			}
+			handle.kills.push({ pid: targetPid, signal });
+			handle.emitExit(null, signal);
+		},
+		isAlive(targetPid) {
+			const realPid = targetPid < 0 ? -targetPid : targetPid;
+			return byPid.get(realPid)?.isAlive() ?? false;
+		},
+		now() {
+			return nowMs;
+		},
+	};
+
+	return {
+		port,
+		spawned,
+		advance(ms: number) {
+			nowMs += ms;
+		},
+	};
+}
+
+interface MockHarness {
+	pi: ExtensionAPI;
+	ctx: ExtensionToolContext;
+	tools: Map<string, { execute: (...args: unknown[]) => Promise<{ content: { type: string; text: string }[]; isError?: boolean; details?: unknown; structuredContent?: unknown }> }>;
+	handlers: Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>;
+	commands: Map<string, (args: string, ctx: ExtensionContext) => Promise<void> | void>;
+	shortcuts: Map<string, (ctx: ExtensionContext) => Promise<void> | void>;
+	sentMessages: SentMessage[];
+	entries: Array<{ type: "custom"; customType: string; data: unknown }>;
+	statuses: Map<string, string | undefined>;
+	widgets: Map<string, unknown>;
+	notifications: Array<{ message: string; type?: string }>;
+	setIdle(idle: boolean): void;
+	callTool(name: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<{ text: string; isError: boolean; details: unknown; structuredContent: unknown }>;
+	emit(eventName: string, event: unknown): Promise<unknown[]>;
+}
+
+function createMockHarness(cwd: string): MockHarness {
+	const tools = new Map<string, { execute: (...args: unknown[]) => Promise<{ content: { type: string; text: string }[]; isError?: boolean; details?: unknown; structuredContent?: unknown }> }>();
+	const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+	const commands = new Map<string, (args: string, ctx: ExtensionContext) => Promise<void> | void>();
+	const shortcuts = new Map<string, (ctx: ExtensionContext) => Promise<void> | void>();
+	const sentMessages: SentMessage[] = [];
+	const entries: Array<{ type: "custom"; customType: string; data: unknown }> = [];
+	const statuses = new Map<string, string | undefined>();
+	const widgets = new Map<string, unknown>();
+	const notifications: Array<{ message: string; type?: string }> = [];
+	let idle = true;
+	let callSeq = 0;
+
+	const ctx = {
+		cwd,
+		hasUI: true,
+		mode: "tui",
+		isIdle: () => idle,
+		sessionManager: {
+			getSessionId: () => "sess-test-1",
+			getBranch: () => entries,
+		},
+		ui: {
+			setStatus(key: string, text: string | undefined) {
+				statuses.set(key, text);
+			},
+			setWidget(key: string, content: unknown) {
+				widgets.set(key, content);
+			},
+			notify(message: string, type?: string) {
+				notifications.push({ message, type });
+			},
+		},
+	} as unknown as ExtensionToolContext;
+
+	const pi = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) {
+			const list = handlers.get(event) ?? [];
+			list.push(handler);
+			handlers.set(event, list);
+			return () => {
+				const idx = list.indexOf(handler);
+				if (idx !== -1) list.splice(idx, 1);
+			};
+		},
+		registerTool(def: { name: string; execute: (...args: unknown[]) => Promise<{ content: { type: string; text: string }[]; isError?: boolean; details?: unknown; structuredContent?: unknown }> }) {
+			tools.set(def.name, def);
+		},
+		registerCommand(name: string, opts: { handler: (args: string, ctx: ExtensionContext) => Promise<void> | void }) {
+			commands.set(name, opts.handler);
+		},
+		registerShortcut(key: string, opts: { handler: (ctx: ExtensionContext) => Promise<void> | void }) {
+			shortcuts.set(key, opts.handler);
+		},
+		registerMessageRenderer() {
+			// no-op for unit tests
+		},
+		sendMessage(
+			message: { customType: string; content: string; display: boolean; details: unknown },
+			options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+		) {
+			sentMessages.push({ ...message, options });
+		},
+		appendEntry(customType: string, data?: unknown) {
+			entries.push({ type: "custom", customType, data });
+		},
+	} as unknown as ExtensionAPI;
+
+	const emit = async (eventName: string, event: unknown): Promise<unknown[]> => {
+		const list = handlers.get(eventName) ?? [];
+		const results: unknown[] = [];
+		for (const fn of list) {
+			results.push(await fn(event, ctx));
+		}
+		return results;
+	};
+
+	const callTool = async (name: string, params: Record<string, unknown>, signal?: AbortSignal) => {
+		const toolCallId = `tc-${++callSeq}`;
+		const gateResults = await emit("tool_call", { type: "tool_call", toolCallId, toolName: name, input: params });
+		for (const res of gateResults) {
+			if (res && typeof res === "object" && (res as { block?: boolean }).block) {
+				return {
+					text: (res as { reason?: string }).reason ?? "blocked",
+					isError: true,
+					details: undefined,
+					structuredContent: undefined,
+				};
+			}
+		}
+		const tool = tools.get(name);
+		assert.ok(tool, `tool "${name}" should be registered`);
+		const result = await tool.execute(toolCallId, params, signal, undefined, ctx);
+		return {
+			text: result.content.map((c) => c.text).join("\n"),
+			isError: result.isError === true,
+			details: result.details,
+			structuredContent: result.structuredContent,
+		};
+	};
+
+	return {
+		pi,
+		ctx,
+		tools,
+		handlers,
+		commands,
+		shortcuts,
+		sentMessages,
+		entries,
+		statuses,
+		widgets,
+		notifications,
+		setIdle(next) {
+			idle = next;
+		},
+		callTool,
+		emit,
+	};
+}
+
+const tempDirs: string[] = [];
+function makeTempDir(): string {
+	const dir = mkdtempSync(join(tmpdir(), "pi-poo-int-"));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	while (tempDirs.length > 0) {
+		rmSync(tempDirs.pop()!, { recursive: true, force: true });
+	}
+});
+
+describe("pi-poo-tools integration", () => {
+	it("registers all 4 tools and formats status bar text", async () => {
+		const dir = makeTempDir();
+		const harness = createMockHarness(dir);
+		const fake = createFakeProcessPort();
+		createPooRuntime(harness.pi, {
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			processPort: fake.port,
+			spillDir: dir,
+			feedEntries: [],
+		});
+
+		assert.deepEqual([...harness.tools.keys()].sort(), ["bash", "jobs", "scripts", "subscribe_feed"]);
+		assert.equal(formatStatusText({ bounded: 0, service: 0, feeds: 0 }), undefined);
+		assert.equal(formatStatusText({ bounded: 2, service: 1, feeds: 1 }), "poo: 2 jobs · 1 svc · 1 feed");
+	});
+
+	it("auto-promotes long foreground bash and wakes idle agent on completion", async () => {
+		const dir = makeTempDir();
+		const harness = createMockHarness(dir);
+		const fake = createFakeProcessPort();
+		createPooRuntime(harness.pi, {
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "25" }),
+			processPort: fake.port,
+			graceMs: 20,
+			spillDir: dir,
+			feedEntries: [],
+		});
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+		const res = await harness.callTool("bash", { command: "build-all" });
+		assert.equal(res.isError, false);
+		assert.match(res.text, /auto-promoted to job j1/);
+		assert.equal(harness.statuses.get("poo"), "poo: 1 job");
+
+		const proc = fake.spawned[0]!;
+		proc.stdout.write("build succeeded\n");
+		proc.emitExit(0, null);
+		await new Promise((r) => setImmediate(r));
+
+		assert.equal(harness.sentMessages.length, 1);
+		assert.match(harness.sentMessages[0]!.content, /<job id="j1" tool="bash" outcome="completed"/);
+		assert.match(harness.sentMessages[0]!.content, /build succeeded/);
+		assert.equal(harness.sentMessages[0]!.options?.triggerTurn, true);
+		assert.equal(harness.statuses.get("poo"), undefined);
+	});
+
+	it("supports manual promotion via /bg and ctrl+shift+b", async () => {
+		const dir = makeTempDir();
+		const harness = createMockHarness(dir);
+		const fake = createFakeProcessPort();
+		const runtime = createPooRuntime(harness.pi, {
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			processPort: fake.port,
+			spillDir: dir,
+			feedEntries: [],
+		});
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+		const bashPromise = harness.callTool("bash", { command: "slow-task" });
+		await new Promise((r) => setImmediate(r));
+		assert.equal(runtime.activeForegroundCount(), 1);
+		assert.ok(harness.widgets.get("poo-hint") !== undefined);
+
+		await harness.commands.get("bg")!("", harness.ctx);
+		const res = await bashPromise;
+		assert.equal(res.isError, false);
+		assert.match(res.text, /started job j1/);
+		assert.equal(runtime.activeForegroundCount(), 0);
+		assert.equal(harness.widgets.get("poo-hint"), undefined);
+
+		fake.spawned[0]!.emitExit(0, null);
+		await new Promise((r) => setImmediate(r));
+		await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+	});
+
+	it("manages service jobs, allows repeated service inspect, detaches, and survives quit", async () => {
+		const dir = makeTempDir();
+		const harness = createMockHarness(dir);
+		const fake = createFakeProcessPort();
+		createPooRuntime(harness.pi, {
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			processPort: fake.port,
+			graceMs: 20,
+			spillDir: dir,
+			feedEntries: [],
+		});
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+		const svcRes = await harness.callTool("bash", { command: "nohup my-server &" });
+		assert.equal(svcRes.isError, false);
+		assert.match(svcRes.text, /started service j1/);
+
+		const boundedRes = await harness.callTool("bash", { command: "long-build", background: true });
+		assert.equal(boundedRes.isError, false);
+		assert.match(boundedRes.text, /started job j2/);
+
+		// Service inspect is exempt from repeated-poll refusal.
+		const insp1 = await harness.callTool("jobs", { action: "inspect", job: "j1" });
+		const insp2 = await harness.callTool("jobs", { action: "inspect", job: "j1" });
+		assert.equal(insp1.isError, false);
+		assert.equal(insp2.isError, false);
+
+		// Detach service j1 -> promoted out of session teardown.
+		const detachRes = await harness.callTool("jobs", { action: "detach", job: "j1" });
+		assert.equal(detachRes.isError, false);
+		assert.match(detachRes.text, /detached/i);
+
+		await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+		assert.equal(fake.spawned[0]!.isAlive(), true, "detached service must survive session_shutdown");
+		assert.equal(fake.spawned[1]!.isAlive(), false, "contained bounded job must be killed on quit");
+	});
+
+	it("blocks foreground sleep/no-ops while bounded jobs run, not when only services run", async () => {
+		const dir = makeTempDir();
+		const harness = createMockHarness(dir);
+		const fake = createFakeProcessPort();
+		createPooRuntime(harness.pi, {
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0", PI_POO_SLEEP_THRESHOLD_S: "15" }),
+			processPort: fake.port,
+			spillDir: dir,
+			feedEntries: [],
+		});
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+		// No jobs running -> allowed.
+		const noJobSleepPromise = harness.callTool("bash", { command: "sleep 30" });
+		await new Promise((r) => setImmediate(r));
+		fake.spawned[0]!.emitExit(0, null);
+		const noJobSleep = await noJobSleepPromise;
+		assert.equal(noJobSleep.isError, false);
+
+		// Service job only -> still allowed.
+		await harness.callTool("bash", { command: "setsid dev-server &" });
+		const svcOnlyCheck = await harness.emit("tool_call", {
+			type: "tool_call",
+			toolCallId: "tc-check",
+			toolName: "bash",
+			input: { command: "sleep 30" },
+		});
+		assert.equal((svcOnlyCheck[0] as { block?: boolean } | undefined)?.block, undefined);
+
+		// Bounded job running -> blocked!
+		await harness.callTool("bash", { command: "npm test", background: true });
+		const blocked = await harness.callTool("bash", { command: "sleep 30" });
+		assert.equal(blocked.isError, true);
+		assert.match(blocked.text, /Refused sleep/);
+		assert.match(blocked.text, /subscribe_feed/);
+
+		await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+	});
+
+	it("blocks repeated unchanged jobs(list/inspect) polls and resets after another tool call", async () => {
+		const dir = makeTempDir();
+		const harness = createMockHarness(dir);
+		const fake = createFakeProcessPort();
+		createPooRuntime(harness.pi, {
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			processPort: fake.port,
+			spillDir: dir,
+			feedEntries: [],
+		});
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+		try {
+			await harness.callTool("bash", { command: "npm test", background: true });
+
+			const l1 = await harness.callTool("jobs", { action: "list" });
+			assert.equal(l1.isError, false);
+			const l2 = await harness.callTool("jobs", { action: "list" });
+			assert.equal(l2.isError, true);
+			assert.match(l2.text, /refused repeated poll/i);
+
+			// Another tool call resets the poll guard.
+			await harness.callTool("scripts", { action: "list" });
+			const l3 = await harness.callTool("jobs", { action: "list" });
+			assert.equal(l3.isError, false);
+		} finally {
+			await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+		}
+	});
+
+	it("auto-stops a timer subscribed with until_job when that job finishes first", async () => {
+		const dir = makeTempDir();
+		const harness = createMockHarness(dir);
+		const fake = createFakeProcessPort();
+		const runtime = createPooRuntime(harness.pi, {
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			processPort: fake.port,
+			spillDir: dir,
+			feedEntries: [],
+		});
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+		await harness.callTool("bash", { command: "long-job", background: true });
+		const sub = await harness.callTool("subscribe_feed", {
+			feed: "timer",
+			scope: { schedule: "10m" },
+			once: true,
+			until_job: "j1",
+		});
+		assert.equal(sub.isError, false);
+		assert.equal(runtime.feedsBridge.activeSubscribedCount(), 1);
+
+		fake.spawned[0]!.emitExit(0, null);
+		await new Promise((r) => setImmediate(r));
+		assert.equal(runtime.feedsBridge.activeSubscribedCount(), 0);
+
+		await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+	});
+
+	it("saves versioned scripts, rehydrates from session branch, and runs pinned scripts in bash & ad-hoc feed", async () => {
+		const dir = makeTempDir();
+		const harness = createMockHarness(dir);
+		const fake = createFakeProcessPort();
+		createPooRuntime(harness.pi, {
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			processPort: fake.port,
+			spillDir: dir,
+			feedEntries: [],
+		});
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+		const saved = await harness.callTool("scripts", {
+			action: "save",
+			name: "emit-ping",
+			source: 'echo \'{"text":"ping"}\'',
+			description: "Emit one ping event",
+		});
+		assert.equal(saved.isError, false);
+		assert.match(saved.text, /Saved script emit-ping \(r1/);
+		assert.equal(harness.entries.length, 1);
+
+		// Rehydrate into a brand-new runtime from the recorded branch entry.
+		const harness2 = createMockHarness(dir);
+		harness2.entries.push(...harness.entries);
+		const fake2 = createFakeProcessPort();
+		createPooRuntime(harness2.pi, {
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			processPort: fake2.port,
+			spillDir: dir,
+			feedEntries: [],
+		});
+		await harness2.emit("session_start", { type: "session_start", reason: "resume" });
+
+		const list2 = await harness2.callTool("scripts", { action: "list" });
+		assert.match(list2.text, /emit-ping · r1/);
+
+		const sub = await harness2.callTool("subscribe_feed", { saved: "emit-ping", args: ["a"], once: true });
+		assert.equal(sub.isError, false);
+		fake2.spawned[0]!.stdout.write('{"text":"ping"}\n');
+		await new Promise((r) => setImmediate(r));
+		assert.equal(harness2.sentMessages.length, 1);
+		assert.match(harness2.sentMessages[0]!.content, /ping/);
+
+		await harness2.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+	});
+
+	it("holds on_idle='hold' feeds until next user turn via before_agent_start, and coalesces them on idle job wake", async () => {
+		const dir = makeTempDir();
+		const feedScript = join(dir, "hold-feed.mjs");
+		writeFileSync(
+			feedScript,
+			'process.stdout.write(JSON.stringify({ text: "held-msg" }) + "\\n");\nsetTimeout(() => {}, 5000);\n',
+			"utf8",
+		);
+		const holdEntry: FeedEntry = {
+			name: "quiet",
+			description: "Hold feed",
+			command: [process.execPath, feedScript],
+			env: {},
+			restart: false,
+			onIdle: "hold",
+			maxPending: 10,
+			optional: true,
+			delivery: "followUp",
+			source: "test",
+		};
+
+		const harness = createMockHarness(dir);
+		const fake = createFakeProcessPort();
+		const runtime = createPooRuntime(harness.pi, {
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			processPort: fake.port,
+			spillDir: dir,
+			feedEntries: [holdEntry],
+		});
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+		// Inject a held feed item directly via eventBus (deterministic, no OS timing flakiness).
+		runtime.eventBus.enqueueFeed({
+			id: "feed:quiet",
+			feedName: "quiet",
+			timestamp: Date.now(),
+			content: '<feed name="quiet">held-one</feed>',
+			delivery: "followUp",
+			onIdle: "hold",
+		});
+		assert.equal(harness.sentMessages.length, 0, "hold feed must not wake idle Pi");
+
+		// Next user turn drains held item automatically via before_agent_start.
+		const results = await harness.emit("before_agent_start", {
+			type: "before_agent_start",
+			messageType: "user",
+			prompt: "hi",
+			systemPrompt: "",
+			systemPromptOptions: {},
+		});
+		const injected = results[0] as { message?: { content: string } } | undefined;
+		assert.ok(injected?.message?.content.includes("held-one"));
+
+		// Now enqueue another held item and finish a bounded job -> both coalesce into one wake!
+		runtime.eventBus.enqueueFeed({
+			id: "feed:quiet",
+			feedName: "quiet",
+			timestamp: Date.now(),
+			content: '<feed name="quiet">held-two</feed>',
+			delivery: "followUp",
+			onIdle: "hold",
+		});
+		assert.equal(harness.sentMessages.length, 0);
+		await harness.callTool("bash", { command: "job-wake", background: true });
+		fake.spawned[0]!.emitExit(0, null);
+		await new Promise((r) => setImmediate(r));
+
+		assert.equal(harness.sentMessages.length, 1);
+		assert.match(harness.sentMessages[0]!.content, /held-two/);
+		assert.match(harness.sentMessages[0]!.content, /<job id="j1"/);
+
+		await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+	});
+
+	it("keeps running jobs alive on reload shutdown", async () => {
+		const dir = makeTempDir();
+		const harness = createMockHarness(dir);
+		const fake = createFakeProcessPort();
+		createPooRuntime(harness.pi, {
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			processPort: fake.port,
+			spillDir: dir,
+			feedEntries: [],
+		});
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+		await harness.callTool("bash", { command: "survive-reload", background: true });
+
+		await harness.emit("session_shutdown", { type: "session_shutdown", reason: "reload" });
+		assert.equal(fake.spawned[0]!.isAlive(), true, "reload must not kill running jobs");
+
+		await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+		assert.equal(fake.spawned[0]!.isAlive(), false, "quit must kill contained jobs");
+	});
+
+	it("resets settling state on turn_start when agent_before_settle continues the run", async () => {
+		const dir = makeTempDir();
+		const harness = createMockHarness(dir);
+		const fake = createFakeProcessPort();
+		createPooRuntime(harness.pi, {
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			processPort: fake.port,
+			spillDir: dir,
+			feedEntries: [],
+		});
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+		try {
+			await harness.callTool("bash", { command: "continued-job", background: true });
+			harness.setIdle(false);
+			await harness.emit("agent_before_settle", { type: "agent_before_settle" });
+			// Run continues via turn_start without emitting agent_settled first.
+			await harness.emit("turn_start", { type: "turn_start", turnIndex: 1, timestamp: Date.now() });
+
+			fake.spawned[0]!.stdout.write("continued-done\n");
+			fake.spawned[0]!.emitExit(0, null);
+			await new Promise((r) => setImmediate(r));
+
+			assert.equal(harness.sentMessages.length, 1);
+			assert.match(harness.sentMessages[0]!.content, /continued-done/);
+		} finally {
+			await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+		}
+	});
+
+	it("clears prior saved scripts on session_start(new) when the new branch has none", async () => {
+		const dir = makeTempDir();
+		const harness = createMockHarness(dir);
+		const fake = createFakeProcessPort();
+		createPooRuntime(harness.pi, {
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			processPort: fake.port,
+			spillDir: dir,
+			feedEntries: [],
+		});
+		await harness.emit("session_start", { type: "session_start", reason: "startup" });
+		await harness.callTool("scripts", {
+			action: "save",
+			name: "old-script",
+			source: "echo old",
+		});
+		assert.match((await harness.callTool("scripts", { action: "list" })).text, /old-script/);
+
+		// Switch to a brand-new session with an empty branch.
+		harness.entries.length = 0;
+		await harness.emit("session_start", { type: "session_start", reason: "new" });
+		const afterNew = await harness.callTool("scripts", { action: "list" });
+		assert.equal(afterNew.text, "No saved scripts in this session.");
+
+		await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+	});
+});

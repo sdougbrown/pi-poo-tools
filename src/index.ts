@@ -1,0 +1,834 @@
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { FeedEntry, QuestionDecider } from "@dougbots/agent-feeds-core";
+import { isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { runBash, type RunningBashHandle } from "./bash-runner.ts";
+import {
+	BASH_PROMPT_GUIDELINES,
+	formatAutoPromotedText,
+	formatDurationBudgetWarning,
+	formatDuplicateJobText,
+	formatSleepBlockedReason,
+	formatStartedJobText,
+	JOBS_PROMPT_GUIDELINES,
+	SCRIPTS_PROMPT_GUIDELINES,
+	SUBSCRIBE_FEED_PROMPT_GUIDELINES,
+} from "./coaching.ts";
+import {
+	EVENT_CUSTOM_TYPE,
+	EventBus,
+	TIMER_FEED_BACKLOG,
+	type EventDeliveryDetails,
+	type EventDeliveryOptions,
+} from "./event-bus.ts";
+import { FeedsBridge } from "./feeds-bridge.ts";
+import { JobManager } from "./job-manager.ts";
+import { buildScriptCommand, ScriptStore } from "./scripts-store.ts";
+import { checkSleepOrNoop, classifyBashLaunch } from "./shell-guard.ts";
+import type { TimerHandleLike } from "./timer-feed.ts";
+import {
+	createNodeProcessPort,
+	loadConfig,
+	type JobKind,
+	type PooToolsConfig,
+	type ProcessPort,
+	type ScriptRecord,
+} from "./types.ts";
+import { createEventMessageRenderer, setForegroundHint, updateStatusBar } from "./ui.ts";
+
+const SCRIPTS_ENTRY_TYPE = "pi-poo-scripts";
+const BASH_OUTPUT_SCHEMA = Type.Object({
+	output: Type.String(),
+	truncated: Type.Boolean(),
+	exit_code: Type.Optional(Type.Number()),
+	job_id: Type.Optional(Type.String()),
+	kind: Type.Optional(Type.Union([Type.Literal("foreground"), Type.Literal("bounded"), Type.Literal("service")])),
+	log_path: Type.Optional(Type.String()),
+});
+
+export interface PooExtensionDeps {
+	config?: PooToolsConfig;
+	processPort?: ProcessPort;
+	graceMs?: number;
+	shell?: string;
+	feedEntries?: FeedEntry[];
+	manifestPaths?: string[];
+	spillDir?: string;
+	now?: () => number;
+	decider?: QuestionDecider;
+	maxFeedInstances?: number;
+	setTimer?: (fn: () => void, ms: number) => TimerHandleLike;
+	clearTimer?: (handle: TimerHandleLike) => void;
+}
+
+export interface PooRuntime {
+	readonly config: PooToolsConfig;
+	readonly jobManager: JobManager;
+	readonly scriptStore: ScriptStore;
+	readonly feedsBridge: FeedsBridge;
+	readonly eventBus: EventBus;
+	promoteActiveForeground(ctx?: ExtensionContext): number;
+	activeForegroundCount(): number;
+}
+
+function summarizeCommand(command: string, description?: string): string {
+	const raw = description?.trim() || command.trim();
+	const oneLine = raw.replace(/\s+/g, " ");
+	return oneLine.length > 80 ? `${oneLine.slice(0, 77)}...` : oneLine;
+}
+
+function makeWarningDetails(): EventDeliveryDetails {
+	return {
+		items: [],
+		count: 0,
+		jobCount: 0,
+		feedCount: 0,
+		trigger: "job",
+		delivery: "steer",
+		coalesced: false,
+		wokeIdle: false,
+		unattendedWakeCount: 0,
+		droppedCount: 0,
+	};
+}
+
+function isScriptRecordArray(value: unknown): value is ScriptRecord[] {
+	if (!Array.isArray(value)) return false;
+	return value.every(
+		(item) =>
+			typeof item === "object" &&
+			item !== null &&
+			typeof (item as Record<string, unknown>).name === "string" &&
+			typeof (item as Record<string, unknown>).source === "string" &&
+			typeof (item as Record<string, unknown>).revision === "number" &&
+			typeof (item as Record<string, unknown>).sha256 === "string",
+	);
+}
+
+/**
+ * Create and wire the `@dougbots/pi-poo-tools` runtime onto a Pi `ExtensionAPI`.
+ * Exported separately from the default entry point so tests can inject a mock API and fake `ProcessPort`.
+ */
+export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): PooRuntime {
+	const config = deps?.config ?? loadConfig();
+	const port = deps?.processPort ?? createNodeProcessPort();
+	const now = deps?.now ?? (() => port.now());
+	const spillDir = deps?.spillDir ?? join(tmpdir(), "pi-poo-tools", `pid-${process.pid}`);
+
+	let lastCtx: ExtensionContext | undefined;
+	let isSettling = false;
+	let shuttingDown = false;
+	const activeForeground = new Set<RunningBashHandle>();
+
+	const scriptStore = new ScriptStore({ now });
+
+	const eventBus = new EventBus(config, {
+		isIdle: () => (lastCtx ? lastCtx.isIdle() : true),
+		isSettling: () => isSettling,
+		sendMessage(content: string, options: EventDeliveryOptions): boolean {
+			if (shuttingDown) return false;
+			try {
+				pi.sendMessage(
+					{
+						customType: options.customType,
+						content,
+						display: options.display,
+						details: options.details,
+					},
+					{
+						deliverAs: options.deliverAs,
+						triggerTurn: options.triggerTurn,
+					},
+				);
+				return true;
+			} catch {
+				return false;
+			}
+		},
+	});
+	eventBus.setFeedMaxPending("timer", TIMER_FEED_BACKLOG);
+
+	const jobManager = new JobManager({
+		config,
+		now,
+		setTimer: deps?.setTimer as ((fn: () => void, ms: number) => ReturnType<typeof setTimeout>) | undefined,
+		clearTimer: deps?.clearTimer as ((handle: ReturnType<typeof setTimeout>) => void) | undefined,
+		onJobCompleted(payload) {
+			if (!shuttingDown) {
+				eventBus.enqueueJob(payload, {
+					delivery: "steer",
+					onIdle: config.onIdle,
+					timestamp: now(),
+				});
+			}
+			refreshStatus();
+		},
+		onDurationWarning({ id, elapsedMs, timeoutMs }) {
+			if (shuttingDown) return;
+			const content = formatDurationBudgetWarning(id, elapsedMs, timeoutMs);
+			const busy = lastCtx !== undefined && !lastCtx.isIdle();
+			try {
+				pi.sendMessage(
+					{
+						customType: EVENT_CUSTOM_TYPE,
+						content,
+						display: true,
+						details: makeWarningDetails(),
+					},
+					{ deliverAs: "steer", triggerTurn: busy },
+				);
+			} catch {
+				// Best-effort warning.
+			}
+		},
+	});
+
+	const refreshStatus = () => {
+		updateStatusBar(lastCtx, jobManager.runningCounts());
+	};
+
+	const feedsBridge = new FeedsBridge({
+		processPort: port,
+		decider: deps?.decider,
+		now,
+		maxFeedInstances: deps?.maxFeedInstances,
+		setTimer: deps?.setTimer,
+		clearTimer: deps?.clearTimer,
+		onFeedItem(item) {
+			if (shuttingDown) return false;
+			eventBus.enqueueFeed(item);
+			refreshStatus();
+			return true;
+		},
+		onStatusChange() {
+			refreshStatus();
+		},
+	});
+	jobManager.setFeedProvider(feedsBridge);
+
+	const promoteActiveForeground = (ctx?: ExtensionContext): number => {
+		if (ctx) lastCtx = ctx;
+		let count = 0;
+		for (const handle of [...activeForeground]) {
+			const res = handle.promoteToBackground();
+			if (res.promoted) count++;
+		}
+		setForegroundHint(lastCtx, activeForeground.size > 0, config.showHints);
+		return count;
+	};
+
+	const wireBackgroundCompletion = (jobId: string, handle: RunningBashHandle, summary: string) => {
+		void handle.completion.then((done) => {
+			jobManager.completeJob({
+				id: jobId,
+				outcome: done.outcome,
+				exitCode: done.exitCode,
+				signal: done.signal,
+				stdout: done.stdout,
+				stderr: done.stderr,
+				summary,
+				truncated: done.truncated,
+				logPath: done.logPath,
+				stderrPath: done.stderrPath,
+			});
+			refreshStatus();
+		});
+	};
+
+	const buildControlHandle = (handle: RunningBashHandle) => ({
+		cancel: (reason?: "cancelled" | "timed_out") => handle.cancel(reason),
+		detach: () => handle.detach(),
+		pid: handle.pid,
+		timeoutMs: handle.timeoutMs,
+	});
+
+	// Register custom TUI renderer for job/feed event deliveries.
+	pi.registerMessageRenderer(EVENT_CUSTOM_TYPE, createEventMessageRenderer());
+
+	// 1. bash (replaces Pi's built-in bash tool)
+	pi.registerTool({
+		name: "bash",
+		label: "bash",
+		description:
+			"Execute a bash command (or a saved script via `saved`). Foreground calls auto-promote to a background job after the configured threshold (default 120s). Pass `background: true` or trailing `&` for async jobs; `nohup ... &` / `setsid ... &` launch session services with file-backed stdio. Timeout is in seconds.",
+		promptSnippet: "Run bash commands or saved scripts with auto-backgrounding and service jobs",
+		promptGuidelines: BASH_PROMPT_GUIDELINES,
+		parameters: Type.Object(
+			{
+				command: Type.Optional(Type.String({ description: "Shell command to execute (mutually exclusive with saved)" })),
+				saved: Type.Optional(Type.String({ description: "Name of a saved session script from `scripts`" })),
+				args: Type.Optional(Type.Array(Type.String(), { description: "Positional args passed to a saved script" })),
+				input: Type.Optional(Type.String({ description: "Optional stdin data for foreground/bounded commands" })),
+				timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (max 14400 / 4h)" })),
+				description: Type.Optional(Type.String({ description: "Short human-readable summary of this command" })),
+				background: Type.Optional(Type.Boolean({ description: "Start detached immediately and return a job id" })),
+			},
+			{ additionalProperties: false },
+		),
+		outputSchema: BASH_OUTPUT_SCHEMA,
+		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+		async execute(_toolCallId, params, signal, onUpdate, ctx) {
+			lastCtx = ctx;
+			const hasCommand = params.command !== undefined && params.command.length > 0;
+			const hasSaved = params.saved !== undefined && params.saved.length > 0;
+			if (hasCommand === hasSaved) {
+				return {
+					content: [{ type: "text", text: "Provide exactly one of `command` or `saved`." }],
+					isError: true,
+					details: undefined,
+				};
+			}
+
+			let commandToRun: string;
+			let callIdentity: string;
+			if (hasSaved) {
+				const resolved = scriptStore.resolve(params.saved!);
+				if (!resolved) {
+					const available = scriptStore.list().map((s) => s.name);
+					const hint = available.length > 0 ? ` Available: ${available.join(", ")}.` : "";
+					return {
+						content: [{ type: "text", text: `Unknown saved script "${params.saved}".${hint}` }],
+						isError: true,
+						details: undefined,
+					};
+				}
+				const built = buildScriptCommand(resolved, params.args);
+				commandToRun = built.command;
+				callIdentity = `saved:${resolved.name}@r${resolved.revision}:${JSON.stringify(params.args ?? [])}`;
+			} else {
+				commandToRun = params.command!;
+				callIdentity = `cmd:${commandToRun}`;
+			}
+
+			const launch = classifyBashLaunch(commandToRun);
+			const effectiveKind: JobKind = launch.kind === "service" ? "service" : "bounded";
+			const startInBackground = params.background === true || launch.kind === "background" || launch.kind === "service";
+			const summary = summarizeCommand(launch.originalCommand, params.description);
+			const requestedTimeoutMs =
+				params.timeout !== undefined && Number.isFinite(params.timeout) && params.timeout > 0
+					? Math.min(config.maxJobTimeoutMs, Math.round(params.timeout * 1000))
+					: undefined;
+			const timeoutMs = effectiveKind === "service" ? (requestedTimeoutMs ?? 0) : (requestedTimeoutMs ?? config.jobTimeoutMs);
+			const callKey = `bash:${effectiveKind}:${callIdentity}`;
+
+			let preRegisteredJobId: string | undefined;
+			if (startInBackground) {
+				const reg = jobManager.registerJob({
+					tool: "bash",
+					kind: effectiveKind,
+					command: launch.command,
+					description: summary,
+					timeoutMs,
+					detachable: effectiveKind === "service",
+					callKey,
+				});
+				if (!reg.ok) {
+					const text =
+						reg.reason === "duplicate" && reg.existingJobId
+							? formatDuplicateJobText(reg.existingJobId, summary)
+							: reg.message;
+					return {
+						content: [{ type: "text", text }],
+						isError: true,
+						details: undefined,
+					};
+				}
+				preRegisteredJobId = reg.record.id;
+			}
+
+			let runResult;
+			try {
+				runResult = await runBash(
+					{
+						command: launch.command,
+						cwd: ctx.cwd,
+						env: process.env,
+						input: params.input,
+						timeoutMs,
+						maxJobTimeoutMs: config.maxJobTimeoutMs,
+						autoBgMs: config.autoBgMs,
+						kind: effectiveKind,
+						background: startInBackground,
+						signal,
+						spillDir,
+						onUpdate:
+							onUpdate !== undefined
+								? (partial) => {
+										onUpdate({
+											content: [{ type: "text", text: partial }],
+											details: undefined,
+										});
+									}
+								: undefined,
+					},
+					{
+						port,
+						graceMs: deps?.graceMs,
+						shell: deps?.shell,
+						registerActiveForeground(handle) {
+							activeForeground.add(handle);
+							setForegroundHint(lastCtx, true, config.showHints);
+							return () => {
+								activeForeground.delete(handle);
+								setForegroundHint(lastCtx, activeForeground.size > 0, config.showHints);
+							};
+						},
+					},
+				);
+			} catch (err) {
+				if (preRegisteredJobId !== undefined) {
+					jobManager.completeJob({
+						id: preRegisteredJobId,
+						outcome: "failed",
+						stderr: err instanceof Error ? err.message : String(err),
+						summary,
+					});
+					refreshStatus();
+				}
+				throw err;
+			}
+
+			if (runResult.mode === "foreground") {
+				const done = runResult.result;
+				const ok = done.outcome === "completed";
+				const structuredContent: Record<string, string | number | boolean> = {
+					output: done.formatted,
+					truncated: done.truncated,
+					kind: "foreground",
+					log_path: done.logPath,
+				};
+				if (done.exitCode !== null) structuredContent.exit_code = done.exitCode;
+				return {
+					structuredContent,
+					content: [
+						{
+							type: "text",
+							text: done.formatted.length > 0 ? done.formatted : ok ? "(no output)" : `Command ${done.outcome}.`,
+						},
+					],
+					isError: !ok,
+					details: undefined,
+				};
+			}
+
+			const { handle, autoPromoted } = runResult;
+			let jobId: string;
+			if (preRegisteredJobId !== undefined) {
+				jobId = preRegisteredJobId;
+				jobManager.updateJob(jobId, {
+					pid: handle.pid,
+					logPath: handle.logPath,
+					stderrPath: handle.stderrPath,
+					timeoutMs: handle.timeoutMs,
+					detachable: effectiveKind === "service",
+					handle: buildControlHandle(handle),
+				});
+			} else {
+				const reg = jobManager.registerJob({
+					tool: "bash",
+					kind: effectiveKind,
+					command: launch.command,
+					description: summary,
+					timeoutMs: handle.timeoutMs,
+					pid: handle.pid,
+					logPath: handle.logPath,
+					stderrPath: handle.stderrPath,
+					detachable: false,
+					autoPromoted,
+					callKey,
+					handle: buildControlHandle(handle),
+				});
+				if (!reg.ok) {
+					await handle.cancel("cancelled");
+					return {
+						content: [{ type: "text", text: reg.message }],
+						isError: true,
+						details: undefined,
+					};
+				}
+				jobId = reg.record.id;
+			}
+
+			wireBackgroundCompletion(jobId, handle, summary);
+			refreshStatus();
+
+			const text = autoPromoted
+				? formatAutoPromotedText(jobId, summary, config.autoBgMs)
+				: formatStartedJobText(jobId, summary, effectiveKind);
+
+			const structuredContent: Record<string, string | number | boolean> = {
+				output: text,
+				truncated: false,
+				job_id: jobId,
+				kind: effectiveKind,
+				log_path: handle.logPath,
+			};
+			return {
+				structuredContent,
+				content: [{ type: "text", text }],
+				details: undefined,
+			};
+		},
+	});
+
+	// 2. jobs (unified list/inspect/cancel/detach across jobs, services, and feeds)
+	pi.registerTool({
+		name: "jobs",
+		label: "jobs",
+		description:
+			"List, inspect, cancel, or detach background jobs, services, and subscribed feeds. Defaults to `action: \"list\"`. Do not poll bounded jobs — end your turn to wait for results.",
+		promptSnippet: "List, inspect, cancel, or detach background jobs, services, and feeds",
+		promptGuidelines: JOBS_PROMPT_GUIDELINES,
+		parameters: Type.Object(
+			{
+				action: Type.Optional(
+					Type.Union([
+						Type.Literal("list"),
+						Type.Literal("inspect"),
+						Type.Literal("cancel"),
+						Type.Literal("detach"),
+					]),
+				),
+				job: Type.Optional(Type.String({ description: "Job ID (e.g. j1) or feed ID for inspect/cancel/detach" })),
+			},
+			{ additionalProperties: false },
+		),
+		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			lastCtx = ctx;
+			const result = await jobManager.executeAction({
+				action: params.action,
+				job: params.job,
+			});
+			refreshStatus();
+			return {
+				content: [{ type: "text", text: result.text }],
+				isError: result.isError,
+				details: result.details,
+			};
+		},
+	});
+
+	// 3. subscribe_feed (configured agent-feeds, built-in timer, ad-hoc bash JSON-lines)
+	pi.registerTool({
+		name: "subscribe_feed",
+		label: "subscribe_feed",
+		description:
+			"Subscribe to a configured feed, the built-in `timer` feed (`scope: { schedule: \"10m\" }`), or an ad-hoc bash JSON-lines feed (`command` or `saved`). Provide exactly one of `feed`, `command`, or `saved`.",
+		promptSnippet: "Subscribe to configured feeds, timers, or ad-hoc JSON-lines bash feeds",
+		promptGuidelines: SUBSCRIBE_FEED_PROMPT_GUIDELINES,
+		parameters: Type.Object(
+			{
+				feed: Type.Optional(Type.String({ description: "Configured feed name or built-in \"timer\"" })),
+				scope: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Feed scope fields (e.g. schedule)" })),
+				once: Type.Optional(Type.Boolean({ description: "Stop automatically after the first delivered event" })),
+				until_job: Type.Optional(Type.String({ description: "Auto-stop when this job ID ends (e.g. j1)" })),
+				command: Type.Optional(Type.String({ description: "Ad-hoc bash command emitting one JSON record per stdout line" })),
+				saved: Type.Optional(Type.String({ description: "Saved session script name for an ad-hoc feed" })),
+				args: Type.Optional(Type.Array(Type.String(), { description: "Positional args for saved script" })),
+				input: Type.Optional(Type.String({ description: "Reserved optional input note for saved script" })),
+			},
+			{ additionalProperties: false },
+		),
+		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			lastCtx = ctx;
+			const sources = [
+				params.feed !== undefined && params.feed.length > 0 ? "feed" : null,
+				params.command !== undefined && params.command.length > 0 ? "command" : null,
+				params.saved !== undefined && params.saved.length > 0 ? "saved" : null,
+			].filter((s) => s !== null);
+			if (sources.length !== 1) {
+				return {
+					content: [{ type: "text", text: "Provide exactly one of `feed`, `command`, or `saved`." }],
+					isError: true,
+					details: undefined,
+				};
+			}
+
+			let command: string | undefined = params.command;
+			let label: string | undefined;
+			if (params.saved !== undefined && params.saved.length > 0) {
+				const resolved = scriptStore.resolve(params.saved);
+				if (!resolved) {
+					return {
+						content: [{ type: "text", text: `Unknown saved script "${params.saved}".` }],
+						isError: true,
+						details: undefined,
+					};
+				}
+				command = buildScriptCommand(resolved, params.args).command;
+				label = `${resolved.name}@r${resolved.revision}`;
+			}
+
+			const sub = feedsBridge.subscribe({
+				feed: params.feed,
+				command,
+				label,
+				scope: params.scope,
+				once: params.once,
+				untilJob: params.until_job,
+				cwd: ctx.cwd,
+				env: process.env,
+			});
+			refreshStatus();
+
+			if (!sub.ok) {
+				const available = feedsBridge.availableConfiguredFeeds().map((f) => f.name);
+				const catalogHint =
+					params.feed !== undefined && params.feed !== "timer" && available.length > 0
+						? ` Available configured feeds: ${available.join(", ")}.`
+						: "";
+				return {
+					content: [{ type: "text", text: `${sub.message}${catalogHint}` }],
+					isError: true,
+					details: undefined,
+				};
+			}
+
+			const extras: string[] = [];
+			if (params.once) extras.push("once: stops after first delivery");
+			if (params.until_job) extras.push(`until_job: auto-stops when ${params.until_job} ends`);
+			const suffix = extras.length > 0 ? ` (${extras.join("; ")})` : "";
+			return {
+				content: [{ type: "text", text: `Subscribed ${sub.scopeKind} feed ${sub.id}${suffix}.` }],
+				details: { id: sub.id, scopeKind: sub.scopeKind, existing: sub.existing === true },
+			};
+		},
+	});
+
+	// 4. scripts (session-saved versioned bash scripts)
+	pi.registerTool({
+		name: "scripts",
+		label: "scripts",
+		description: "Manage named, versioned bash scripts saved in this session (`list`, `save`, `inspect`, `remove`).",
+		promptSnippet: "Save, list, inspect, or remove reusable session bash scripts",
+		promptGuidelines: SCRIPTS_PROMPT_GUIDELINES,
+		parameters: Type.Object(
+			{
+				action: Type.Optional(
+					Type.Union([
+						Type.Literal("list"),
+						Type.Literal("save"),
+						Type.Literal("inspect"),
+						Type.Literal("remove"),
+					]),
+				),
+				name: Type.Optional(Type.String({ description: "Script name (required for save/inspect/remove)" })),
+				source: Type.Optional(Type.String({ description: "Bash script source (required for save)" })),
+				description: Type.Optional(Type.String({ description: "Optional description" })),
+			},
+			{ additionalProperties: false },
+		),
+		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			lastCtx = ctx;
+			const action = params.action ?? "list";
+			switch (action) {
+				case "list": {
+					const records = scriptStore.list();
+					if (records.length === 0) {
+						return { content: [{ type: "text", text: "No saved scripts in this session." }], details: { scripts: [] } };
+					}
+					const lines = records.map(
+						(r) => `${r.name} · r${r.revision} · ${r.sha256.slice(0, 8)}${r.description ? ` · ${r.description}` : ""}`,
+					);
+					return { content: [{ type: "text", text: lines.join("\n") }], details: { scripts: records } };
+				}
+				case "save": {
+					const res = scriptStore.save({
+						name: params.name ?? "",
+						source: params.source ?? "",
+						description: params.description,
+					});
+					if (!res.ok) {
+						return { content: [{ type: "text", text: res.message }], isError: true, details: undefined };
+					}
+					pi.appendEntry(SCRIPTS_ENTRY_TYPE, scriptStore.exportState());
+					return {
+						content: [
+							{
+								type: "text",
+								text: `${res.changed ? "Saved" : "Unchanged"} script ${res.record.name} (r${res.record.revision}, sha256:${res.record.sha256.slice(0, 8)}).`,
+							},
+						],
+						details: { record: res.record, changed: res.changed },
+					};
+				}
+				case "inspect": {
+					if (!params.name) {
+						return { content: [{ type: "text", text: "`name` is required for scripts(action=\"inspect\")." }], isError: true, details: undefined };
+					}
+					const rec = scriptStore.inspect(params.name);
+					if (!rec) {
+						return { content: [{ type: "text", text: `Unknown script "${params.name}".` }], isError: true, details: undefined };
+					}
+					const header = `${rec.name} · r${rec.revision} · sha256:${rec.sha256}${rec.description ? ` · ${rec.description}` : ""}`;
+					return { content: [{ type: "text", text: `${header}\n\n${rec.source}` }], details: { record: rec } };
+				}
+				case "remove": {
+					if (!params.name) {
+						return { content: [{ type: "text", text: "`name` is required for scripts(action=\"remove\")." }], isError: true, details: undefined };
+					}
+					const res = scriptStore.remove(params.name);
+					if (!res.ok) {
+						return { content: [{ type: "text", text: res.message }], isError: true, details: undefined };
+					}
+					pi.appendEntry(SCRIPTS_ENTRY_TYPE, scriptStore.exportState());
+					return {
+						content: [{ type: "text", text: `Removed script ${res.record.name} (last revision r${res.record.revision}).` }],
+						details: { record: res.record },
+					};
+				}
+			}
+		},
+	});
+
+	// /bg command and ctrl+shift+b shortcut for manual foreground -> background promotion
+	pi.registerCommand("bg", {
+		description: "Move running foreground bash command(s) to the background",
+		handler: async (_args, ctx) => {
+			const moved = promoteActiveForeground(ctx);
+			if (ctx.hasUI) {
+				ctx.ui.notify(
+					moved > 0 ? `Moved ${moved} command(s) to the background.` : "No foreground bash command is running.",
+					"info",
+				);
+			}
+		},
+	});
+
+	pi.registerShortcut("ctrl+shift+b", {
+		description: "Move running foreground bash command(s) to the background",
+		handler: (ctx) => {
+			const moved = promoteActiveForeground(ctx);
+			if (moved > 0 && ctx.hasUI) {
+				ctx.ui.notify(`Moved ${moved} command(s) to the background.`, "info");
+			}
+		},
+	});
+
+	// Lifecycle hooks
+	pi.on("session_start", async (event, ctx) => {
+		shuttingDown = false;
+		isSettling = false;
+		lastCtx = ctx;
+		if (event.reason !== "reload") {
+			let restored: ScriptRecord[] = [];
+			const branch = ctx.sessionManager.getBranch();
+			for (let i = branch.length - 1; i >= 0; i--) {
+				const entry = branch[i];
+				if (entry && entry.type === "custom" && entry.customType === SCRIPTS_ENTRY_TYPE && isScriptRecordArray(entry.data)) {
+					restored = entry.data;
+					break;
+				}
+			}
+			scriptStore.importState(restored);
+		}
+		try {
+			await feedsBridge.start({
+				sessionId: ctx.sessionManager.getSessionId(),
+				cwd: ctx.cwd,
+				entries: deps?.feedEntries,
+				manifestPaths: deps?.manifestPaths,
+			});
+		} catch (err) {
+			if (ctx.hasUI) {
+				ctx.ui.notify(`agent-feeds failed to start: ${err instanceof Error ? err.message : String(err)}`, "warning");
+			}
+		}
+		refreshStatus();
+	});
+
+	pi.on("session_shutdown", async (event) => {
+		isSettling = false;
+		setForegroundHint(lastCtx, false, config.showHints);
+		if (event.reason === "reload") {
+			await jobManager.shutdown({ keepRunning: true });
+			await feedsBridge.stop();
+			return;
+		}
+		shuttingDown = true;
+		await jobManager.shutdown({ keepRunning: false });
+		await feedsBridge.stop();
+		eventBus.clear();
+		updateStatusBar(lastCtx, { bounded: 0, service: 0, feeds: 0 });
+	});
+
+	pi.on("tool_call", (event, ctx) => {
+		lastCtx = ctx;
+		if (event.toolName !== "jobs") {
+			jobManager.noteOtherToolCall();
+		}
+		if (isToolCallEventType("bash", event) && jobManager.runningBlockingCount() > 0 && config.sleepThresholdS > 0) {
+			const rawCommand = event.input.command;
+			if (typeof rawCommand === "string" && rawCommand.length > 0) {
+				const check = checkSleepOrNoop(rawCommand, config.sleepThresholdS);
+				if (check.blocked) {
+					return {
+						block: true,
+						reason: formatSleepBlockedReason(check.kind, check.detail, jobManager.runningBlockingIds()),
+					};
+				}
+			}
+		}
+		return undefined;
+	});
+
+	pi.on("before_agent_start", (event, ctx) => {
+		lastCtx = ctx;
+		if (event.messageType !== "user") return undefined;
+		const bundle = eventBus.drainHeldForUserTurn();
+		eventBus.onUserTurnStart();
+		if (bundle === null) return undefined;
+		return {
+			message: {
+				customType: EVENT_CUSTOM_TYPE,
+				content: bundle.content,
+				display: true,
+				details: bundle.details,
+			},
+		};
+	});
+
+	pi.on("turn_start", (_event, ctx) => {
+		lastCtx = ctx;
+		if (isSettling) {
+			isSettling = false;
+			eventBus.onAgentSettled();
+			refreshStatus();
+		}
+	});
+
+	pi.on("turn_end", (_event, ctx) => {
+		lastCtx = ctx;
+		jobManager.noteTurnBoundary();
+	});
+
+	pi.on("agent_before_settle", (_event, ctx) => {
+		lastCtx = ctx;
+		isSettling = true;
+	});
+
+	pi.on("agent_settled", (_event, ctx) => {
+		lastCtx = ctx;
+		isSettling = false;
+		eventBus.onAgentSettled();
+		refreshStatus();
+	});
+
+	return {
+		config,
+		jobManager,
+		scriptStore,
+		feedsBridge,
+		eventBus,
+		promoteActiveForeground,
+		activeForegroundCount: () => activeForeground.size,
+	};
+}
+
+export default function piPooTools(pi: ExtensionAPI): void {
+	createPooRuntime(pi);
+}

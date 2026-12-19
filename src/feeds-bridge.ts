@@ -1,0 +1,847 @@
+import {
+	discoverManifestPaths,
+	FeedRunner,
+	instanceId,
+	loadManifests,
+	MAX_LINE_BYTES,
+	parseMessageLine,
+	ProtocolError,
+	renderFeedElement,
+	type FeedEntry,
+	type FeedEvent,
+	type FeedStatusRow,
+	type QuestionDecider,
+	type RunnerLogger,
+} from "@dougbots/agent-feeds-core";
+import { createTimerFeed, type TimerFeedInstance, type TimerHandleLike } from "./timer-feed.ts";
+import {
+	createNodeProcessPort,
+	DEFAULT_AD_HOC_MAX_DELIVERIES,
+	MAX_FEED_INSTANCES,
+	type DeliveryMode,
+	type FeedInspectInfo,
+	type FeedProvider,
+	type FeedQueueItem,
+	type FeedSummary,
+	type OnIdleMode,
+	type ProcessPort,
+	type SpawnedProcess,
+} from "./types.ts";
+
+const STDERR_CAP_BYTES = 4096;
+const SIGKILL_ESCALATION_MS = 500;
+
+export interface FeedsBridgeOptions {
+	onFeedItem: (item: FeedQueueItem) => boolean | void;
+	onStatusChange?: (status: { active: number; configured: number; lastError?: string }) => void;
+	processPort?: ProcessPort;
+	decider?: QuestionDecider;
+	logger?: RunnerLogger;
+	nextSeq?: () => number;
+	now?: () => number;
+	maxFeedInstances?: number;
+	setTimer?: (fn: () => void, delayMs: number) => TimerHandleLike;
+	clearTimer?: (handle: TimerHandleLike) => void;
+}
+
+export interface FeedsBridgeStartOptions {
+	sessionId?: string;
+	cwd?: string;
+	env?: Record<string, string | undefined>;
+	/** Pre-loaded manifest entries (skips filesystem discovery; useful for tests). */
+	entries?: FeedEntry[];
+	/** Explicit manifest files/directories overriding discovery. */
+	manifestPaths?: string[];
+}
+
+export interface SubscribeFeedParams {
+	feed?: string;
+	command?: string;
+	label?: string;
+	scope?: Record<string, string>;
+	once?: boolean;
+	untilJob?: string;
+	maxDeliveries?: number;
+	cwd?: string;
+	env?: NodeJS.ProcessEnv;
+	delivery?: DeliveryMode;
+}
+
+export type SubscribeFeedResult =
+	| { ok: true; id: string; scopeKind: "configured" | "timer" | "ad-hoc"; existing?: boolean }
+	| { ok: false; message: string };
+
+export interface AvailableConfiguredFeed {
+	name: string;
+	optional: boolean;
+	description?: string;
+	scopeFields?: string[];
+}
+
+interface ConfiguredMeta {
+	startedAt?: number;
+	once?: boolean;
+	untilJob?: string;
+	deliveries: number;
+	wakes: number;
+	lastError?: string;
+}
+
+interface AdHocInstance {
+	id: string;
+	name: string;
+	command: string;
+	once: boolean;
+	untilJob?: string;
+	maxDeliveries: number;
+	delivery: DeliveryMode;
+	startedAt: number;
+	status: "running" | "ended" | "faulted" | "stopped";
+	child: SpawnedProcess | null;
+	buffer: string;
+	stderrChunks: Buffer[];
+	stderrBytes: number;
+	deliveries: number;
+	wakes: number;
+	pending: number;
+	lastError?: string;
+	stopRequested: boolean;
+	escalateTimer: ReturnType<typeof setTimeout> | null;
+	exitPromise: Promise<void>;
+	resolveExit: () => void;
+}
+
+function isActiveStatus(status: string): boolean {
+	return status === "starting" || status === "running" || status === "restarting" || status === "suspended";
+}
+
+function formatTimerInstanceId(schedule: string, once: boolean, untilJob: string | undefined): string {
+	const parts = [`schedule=${encodeURIComponent(schedule.trim())}`];
+	if (once) parts.push("once");
+	if (untilJob !== undefined && untilJob !== "") {
+		parts.push(`until=${encodeURIComponent(untilJob)}`);
+	}
+	return `feed:timer[${parts.join(";")}]`;
+}
+
+/**
+ * Unified feeds manager implementing `FeedProvider` on top of `@dougbots/agent-feeds-core`.
+ *
+ * Manages three feed kinds under one shared instance cap (`MAX_FEED_INSTANCES = 8`):
+ * - Configured manifest feeds via `FeedRunner` (preserving per-feed `onIdle` & `delivery`,
+ *   tracking `lastError` via `logger`, and cleanly shutting down on `stop()`).
+ * - Built-in `timer` feeds (`scope: { schedule }`).
+ * - Ad-hoc bash JSON-lines feeds (`command`).
+ */
+export class FeedsBridge implements FeedProvider {
+	private readonly onFeedItem: (item: FeedQueueItem) => boolean | void;
+	private readonly onStatusChange?: (status: { active: number; configured: number; lastError?: string }) => void;
+	private readonly processPort: ProcessPort;
+	private readonly decider?: QuestionDecider;
+	private readonly logger?: RunnerLogger;
+	private readonly nextSeq: () => number;
+	private readonly now: () => number;
+	private readonly maxFeedInstances: number;
+	private readonly setTimer?: (fn: () => void, delayMs: number) => TimerHandleLike;
+	private readonly clearTimer?: (handle: TimerHandleLike) => void;
+
+	private runner: FeedRunner | null = null;
+	private entriesByName = new Map<string, FeedEntry>();
+	private configuredMeta = new Map<string, ConfiguredMeta>();
+	private timers = new Map<string, TimerFeedInstance>();
+	private adHoc = new Map<string, AdHocInstance>();
+	private defaultCwd?: string;
+	private defaultEnv?: NodeJS.ProcessEnv;
+	private adHocCounter = 0;
+	private seqCounter = 0;
+	private lastError?: string;
+
+	constructor(options: FeedsBridgeOptions) {
+		this.onFeedItem = options.onFeedItem;
+		this.onStatusChange = options.onStatusChange;
+		this.processPort = options.processPort ?? createNodeProcessPort();
+		this.decider = options.decider;
+		this.logger = options.logger;
+		this.now = options.now ?? (() => this.processPort.now());
+		this.nextSeq = options.nextSeq ?? (() => ++this.seqCounter);
+		this.maxFeedInstances = options.maxFeedInstances ?? MAX_FEED_INSTANCES;
+		this.setTimer = options.setTimer;
+		this.clearTimer = options.clearTimer;
+	}
+
+	async start(options: FeedsBridgeStartOptions = {}): Promise<void> {
+		await this.stop();
+		this.defaultCwd = options.cwd ?? process.cwd();
+		this.defaultEnv = options.env;
+
+		let entries: FeedEntry[];
+		if (options.entries !== undefined) {
+			entries = options.entries;
+		} else if (options.manifestPaths !== undefined) {
+			entries = await loadManifests(options.manifestPaths, { cwd: this.defaultCwd });
+		} else {
+			const env = options.env ?? process.env;
+			const { paths, projectPath } = discoverManifestPaths(env, this.defaultCwd);
+			entries = await loadManifests(paths, {
+				projectPaths: projectPath ? [projectPath] : [],
+				cwd: this.defaultCwd,
+			});
+		}
+
+		this.entriesByName = new Map(entries.map((entry) => [entry.name, entry]));
+		this.configuredMeta.clear();
+		this.lastError = undefined;
+
+		const runner = new FeedRunner(entries, {
+			sessionId: options.sessionId,
+			cwd: this.defaultCwd,
+			hostEnv: options.env,
+			decider: this.decider,
+			onEvent: (event) => this.handleConfiguredEvent(event),
+			logger: (level, message, meta) => {
+				const feedKey = typeof meta?.feed === "string" ? meta.feed : undefined;
+				if (level === "error") {
+					this.lastError = message;
+					if (feedKey) {
+						const record = this.ensureConfiguredMeta(feedKey);
+						record.lastError = message;
+					}
+					this.notifyStatus();
+				}
+				this.logger?.(level, message, meta);
+			},
+		});
+		this.runner = runner;
+		runner.start();
+		this.notifyStatus();
+	}
+
+	private ensureConfiguredMeta(id: string): ConfiguredMeta {
+		let meta = this.configuredMeta.get(id);
+		if (!meta) {
+			meta = { deliveries: 0, wakes: 0 };
+			this.configuredMeta.set(id, meta);
+		}
+		return meta;
+	}
+
+	private handleConfiguredEvent(event: FeedEvent): boolean {
+		const entry = this.entriesByName.get(event.feed);
+		const id = event.instanceId ?? event.feed;
+		const onIdle: OnIdleMode = entry?.onIdle ?? "wake";
+		const delivery: DeliveryMode = event.delivery ?? entry?.delivery ?? "followUp";
+		const content = renderFeedElement(event);
+		const item: FeedQueueItem = {
+			kind: "feed",
+			seq: this.nextSeq(),
+			id,
+			feedName: event.feed,
+			timestamp: this.now(),
+			content,
+			delivery,
+			onIdle,
+			from: event.from,
+		};
+
+		const meta = this.ensureConfiguredMeta(id);
+		try {
+			const accepted = this.onFeedItem(item);
+			if (accepted === false) {
+				// Leave event in FeedRunner's queue for later drain/check.
+				return false;
+			}
+			meta.deliveries += 1;
+			meta.wakes += 1;
+			return true;
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			meta.lastError = message;
+			this.lastError = message;
+			this.notifyStatus();
+			return false;
+		}
+	}
+
+	availableConfiguredFeeds(): AvailableConfiguredFeed[] {
+		return Array.from(this.entriesByName.values(), (entry) => ({
+			name: entry.name,
+			optional: entry.optional,
+			description: entry.description || undefined,
+			scopeFields: entry.scope ? Object.keys(entry.scope).sort() : undefined,
+		}));
+	}
+
+	activeSubscribedCount(): number {
+		let count = 0;
+		if (this.runner) {
+			const alwaysOn = new Set(
+				Array.from(this.entriesByName.values())
+					.filter((entry) => !entry.optional)
+					.map((entry) => entry.name),
+			);
+			for (const row of this.runner.status()) {
+				if (!alwaysOn.has(row.id) && isActiveStatus(row.state)) {
+					count += 1;
+				}
+			}
+		}
+		for (const timer of this.timers.values()) {
+			if (timer.isActive) count += 1;
+		}
+		for (const proc of this.adHoc.values()) {
+			if (proc.status === "running") count += 1;
+		}
+		return count;
+	}
+
+	private notifyStatus(): void {
+		if (!this.onStatusChange) return;
+		const configured = this.runner ? this.runner.status().filter((r) => isActiveStatus(r.state)).length : 0;
+		this.onStatusChange({
+			active: this.activeSubscribedCount(),
+			configured,
+			lastError: this.lastError,
+		});
+	}
+
+	subscribe(params: SubscribeFeedParams): SubscribeFeedResult {
+		const hasFeed = typeof params.feed === "string" && params.feed.trim() !== "";
+		const hasCommand = typeof params.command === "string" && params.command.trim() !== "";
+		if (hasFeed === hasCommand) {
+			return {
+				ok: false,
+				message: 'subscribe requires exactly one of "feed" or "command"',
+			};
+		}
+
+		if (hasFeed) {
+			const feedName = params.feed!.trim();
+			if (feedName === "timer") {
+				return this.subscribeTimer(params);
+			}
+			return this.subscribeConfigured(feedName, params);
+		}
+		return this.subscribeAdHoc(params);
+	}
+
+	private subscribeTimer(params: SubscribeFeedParams): SubscribeFeedResult {
+		const scope = params.scope ?? {};
+		const schedule = scope.schedule;
+		if (typeof schedule !== "string" || schedule.trim() === "") {
+			return { ok: false, message: 'timer feed requires scope.schedule (Go duration or 5-field cron)' };
+		}
+		for (const key of Object.keys(scope)) {
+			if (key !== "schedule") {
+				return { ok: false, message: `timer feed: unknown scope field "${key}"` };
+			}
+		}
+
+		const once = params.once === true;
+		const untilJob = params.untilJob;
+		const id = formatTimerInstanceId(schedule, once, untilJob);
+		const existing = this.timers.get(id);
+		if (existing && existing.isActive) {
+			return { ok: true, id, scopeKind: "timer", existing: true };
+		}
+
+		if (this.activeSubscribedCount() >= this.maxFeedInstances) {
+			return {
+				ok: false,
+				message: `feed instance cap reached (${this.maxFeedInstances}); cancel an active subscription first`,
+			};
+		}
+
+		try {
+			const timer = createTimerFeed({
+				id,
+				schedule,
+				once,
+				untilJob,
+				delivery: params.delivery ?? "steer",
+				onFire: (item) => this.onFeedItem(item),
+				onEnd: () => this.notifyStatus(),
+				now: this.now,
+				nextSeq: this.nextSeq,
+				setTimer: this.setTimer,
+				clearTimer: this.clearTimer,
+			});
+			this.timers.set(id, timer);
+			this.notifyStatus();
+			return { ok: true, id, scopeKind: "timer" };
+		} catch (err) {
+			return { ok: false, message: err instanceof Error ? err.message : String(err) };
+		}
+	}
+
+	private subscribeConfigured(feedName: string, params: SubscribeFeedParams): SubscribeFeedResult {
+		if (!this.runner) {
+			return { ok: false, message: "feeds bridge has not been started" };
+		}
+		const entry = this.entriesByName.get(feedName);
+		if (!entry) {
+			const available = this.availableConfiguredFeeds()
+				.filter((f) => f.optional)
+				.map((f) => f.name);
+			const hint = available.length > 0 ? ` Available optional feeds: ${available.join(", ")}, timer.` : " Available optional feeds: timer.";
+			return { ok: false, message: `unknown feed "${feedName}".${hint}` };
+		}
+		if (!entry.optional) {
+			return { ok: false, message: `feed "${feedName}" is always-on; it cannot be subscribed to` };
+		}
+
+		const once = params.once === true;
+		const predictedId = instanceId(feedName, params.scope, once);
+		const existingRow = this.runner.status().find((row) => row.id === predictedId);
+		const alreadyActive = existingRow !== undefined && isActiveStatus(existingRow.state);
+		if (!alreadyActive && this.activeSubscribedCount() >= this.maxFeedInstances) {
+			return {
+				ok: false,
+				message: `feed instance cap reached (${this.maxFeedInstances}); cancel an active subscription first`,
+			};
+		}
+
+		try {
+			const id = this.runner.subscribe(feedName, params.scope, { once });
+			const meta = this.ensureConfiguredMeta(id);
+			meta.startedAt = meta.startedAt ?? this.now();
+			meta.once = once;
+			if (params.untilJob !== undefined) meta.untilJob = params.untilJob;
+			this.notifyStatus();
+			return { ok: true, id, scopeKind: "configured", existing: alreadyActive || undefined };
+		} catch (err) {
+			return { ok: false, message: err instanceof Error ? err.message : String(err) };
+		}
+	}
+
+	private subscribeAdHoc(params: SubscribeFeedParams): SubscribeFeedResult {
+		if (this.activeSubscribedCount() >= this.maxFeedInstances) {
+			return {
+				ok: false,
+				message: `feed instance cap reached (${this.maxFeedInstances}); cancel an active subscription first`,
+			};
+		}
+
+		const command = params.command!;
+		const maxDeliveries = params.maxDeliveries ?? DEFAULT_AD_HOC_MAX_DELIVERIES;
+		if (!Number.isInteger(maxDeliveries) || maxDeliveries < 1) {
+			return { ok: false, message: "maxDeliveries must be a positive integer" };
+		}
+
+		const index = ++this.adHocCounter;
+		const name = params.label?.trim() || `ad-hoc-${index}`;
+		const id = `feed:ad-hoc-${index}`;
+		const once = params.once === true;
+
+		let resolveExit!: () => void;
+		const exitPromise = new Promise<void>((resolve) => {
+			resolveExit = resolve;
+		});
+
+		const inst: AdHocInstance = {
+			id,
+			name,
+			command,
+			once,
+			untilJob: params.untilJob,
+			maxDeliveries,
+			delivery: params.delivery ?? "followUp",
+			startedAt: this.now(),
+			status: "running",
+			child: null,
+			buffer: "",
+			stderrChunks: [],
+			stderrBytes: 0,
+			deliveries: 0,
+			wakes: 0,
+			pending: 0,
+			stopRequested: false,
+			escalateTimer: null,
+			exitPromise,
+			resolveExit,
+		};
+
+		let child: SpawnedProcess;
+		try {
+			child = this.processPort.spawn("bash", ["-c", command], {
+				cwd: params.cwd ?? this.defaultCwd,
+				env: params.env ?? this.defaultEnv ?? process.env,
+				detached: true,
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+		} catch (err) {
+			return { ok: false, message: `failed to spawn ad-hoc feed: ${err instanceof Error ? err.message : String(err)}` };
+		}
+
+		inst.child = child;
+		this.adHoc.set(id, inst);
+
+		child.stderr?.on("data", (chunk: Buffer | string) => {
+			if (inst.stderrBytes >= STDERR_CAP_BYTES) return;
+			const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+			const remaining = STDERR_CAP_BYTES - inst.stderrBytes;
+			const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+			inst.stderrChunks.push(slice);
+			inst.stderrBytes += slice.length;
+		});
+
+		child.stdout?.setEncoding("utf8");
+		child.stdout?.on("data", (chunk: string | Buffer) => {
+			if (inst.status !== "running") return;
+			inst.buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+			for (;;) {
+				const nl = inst.buffer.indexOf("\n");
+				if (nl === -1) break;
+				const line = inst.buffer.slice(0, nl);
+				inst.buffer = inst.buffer.slice(nl + 1);
+				if (line.trim() === "") continue;
+				this.handleAdHocLine(inst, line);
+				if (inst.status !== "running") return;
+			}
+			if (Buffer.byteLength(inst.buffer, "utf8") > MAX_LINE_BYTES) {
+				this.faultAdHoc(inst, `malformed_output: line exceeds ${MAX_LINE_BYTES} bytes before newline`);
+			}
+		});
+
+		child.onError((err) => {
+			if (inst.status === "running" && !inst.stopRequested) {
+				inst.status = "faulted";
+				inst.lastError = `process error: ${err.message}`;
+				this.lastError = inst.lastError;
+			}
+			this.clearAdHocTimer(inst);
+			inst.child = null;
+			inst.resolveExit();
+			this.notifyStatus();
+		});
+
+		child.onExit((code, signal) => {
+			this.clearAdHocTimer(inst);
+			inst.child = null;
+			if (inst.status === "running") {
+				if (inst.stopRequested) {
+					inst.status = "stopped";
+				} else if (code === 0) {
+					// Flush a trailing unterminated non-empty line on clean exit.
+					if (inst.buffer.trim() !== "") {
+						const tail = inst.buffer;
+						inst.buffer = "";
+						this.handleAdHocLine(inst, tail);
+					}
+					if (inst.status === "running") {
+						inst.status = "ended";
+					}
+				} else {
+					const stderr = Buffer.concat(inst.stderrChunks).toString("utf8").trim();
+					const reason = signal ? `killed by ${signal}` : `exited ${code ?? "abnormal"}`;
+					inst.status = "faulted";
+					inst.lastError = stderr ? `${reason}: ${stderr}` : reason;
+					this.lastError = inst.lastError;
+				}
+			}
+			inst.resolveExit();
+			this.notifyStatus();
+		});
+
+		this.notifyStatus();
+		return { ok: true, id, scopeKind: "ad-hoc" };
+	}
+
+	private handleAdHocLine(inst: AdHocInstance, line: string): void {
+		let record;
+		try {
+			record = parseMessageLine(line, inst.name);
+		} catch (err) {
+			if (err instanceof ProtocolError) {
+				this.faultAdHoc(inst, `malformed_output: ${err.message}`);
+				return;
+			}
+			this.faultAdHoc(inst, err instanceof Error ? err.message : String(err));
+			return;
+		}
+
+		const item: FeedQueueItem = {
+			kind: "feed",
+			seq: this.nextSeq(),
+			id: inst.id,
+			feedName: inst.name,
+			timestamp: this.now(),
+			content: renderFeedElement(record),
+			delivery: inst.delivery,
+			onIdle: "wake",
+			from: record.from,
+		};
+
+		inst.deliveries += 1;
+		try {
+			const accepted = this.onFeedItem(item);
+			if (accepted === false) {
+				inst.pending += 1;
+			} else {
+				inst.wakes += 1;
+			}
+		} catch (err) {
+			inst.lastError = err instanceof Error ? err.message : String(err);
+			inst.pending += 1;
+		}
+
+		if (inst.once) {
+			this.stopAdHoc(inst, "ended");
+		} else if (inst.deliveries >= inst.maxDeliveries) {
+			this.stopAdHoc(inst, "ended");
+		}
+	}
+
+	private faultAdHoc(inst: AdHocInstance, message: string): void {
+		inst.lastError = message;
+		this.lastError = message;
+		this.stopAdHoc(inst, "faulted");
+	}
+
+	private clearAdHocTimer(inst: AdHocInstance): void {
+		if (inst.escalateTimer !== null) {
+			clearTimeout(inst.escalateTimer);
+			inst.escalateTimer = null;
+		}
+	}
+
+	private killAdHocProcess(child: SpawnedProcess, signal: NodeJS.Signals): void {
+		const pid = child.pid;
+		if (pid !== undefined && pid > 0) {
+			try {
+				this.processPort.kill(-pid, signal);
+				return;
+			} catch {
+				// Fall back to direct kill when not a process-group leader (or in mocks).
+			}
+		}
+		try {
+			child.kill(signal);
+		} catch {
+			// Process already exited.
+		}
+	}
+
+	private stopAdHoc(inst: AdHocInstance, targetStatus: "stopped" | "ended" | "faulted"): void {
+		inst.stopRequested = true;
+		inst.status = targetStatus;
+		const child = inst.child;
+		if (!child) {
+			this.clearAdHocTimer(inst);
+			inst.resolveExit();
+			this.notifyStatus();
+			return;
+		}
+		this.killAdHocProcess(child, "SIGTERM");
+		if (inst.escalateTimer === null) {
+			inst.escalateTimer = setTimeout(() => {
+				inst.escalateTimer = null;
+				if (inst.child) {
+					this.killAdHocProcess(inst.child, "SIGKILL");
+				}
+			}, SIGKILL_ESCALATION_MS);
+			inst.escalateTimer.unref?.();
+		}
+		this.notifyStatus();
+	}
+
+	drain(feedOrInstance?: string): FeedEvent[] {
+		if (!this.runner) return [];
+		return feedOrInstance ? this.runner.drainFeed(feedOrInstance) : this.runner.drain();
+	}
+
+	list(): FeedSummary[] {
+		const summaries: FeedSummary[] = [];
+
+		if (this.runner) {
+			for (const row of this.runner.status()) {
+				summaries.push(this.configuredRowToSummary(row));
+			}
+		}
+		for (const timer of this.timers.values()) {
+			summaries.push(timer.getSummary());
+		}
+		for (const inst of this.adHoc.values()) {
+			summaries.push(this.adHocToSummary(inst));
+		}
+
+		return summaries;
+	}
+
+	inspect(id: string): FeedInspectInfo | undefined {
+		const timer = this.timers.get(id);
+		if (timer) return timer.getInspect();
+
+		const inst = this.adHoc.get(id);
+		if (inst) return this.adHocToInspect(inst);
+
+		if (this.runner) {
+			const row = this.runner.status().find((r) => r.id === id || r.name === id);
+			if (row) return this.configuredRowToInspect(row);
+		}
+		return undefined;
+	}
+
+	async cancel(id: string): Promise<{ ok: boolean; message: string }> {
+		const timer = this.timers.get(id);
+		if (timer) {
+			if (!timer.isActive) {
+				return { ok: false, message: `timer feed ${id} is already stopped` };
+			}
+			timer.stop("cancelled");
+			return { ok: true, message: `Cancelled timer feed ${id}` };
+		}
+
+		const inst = this.adHoc.get(id);
+		if (inst) {
+			if (inst.status !== "running") {
+				return { ok: false, message: `ad-hoc feed ${id} is already ${inst.status}` };
+			}
+			this.stopAdHoc(inst, "stopped");
+			await inst.exitPromise;
+			return { ok: true, message: `Cancelled ad-hoc feed ${id}` };
+		}
+
+		if (this.runner) {
+			const row = this.runner.status().find((r) => r.id === id);
+			if (row) {
+				if (!isActiveStatus(row.state)) {
+					return { ok: false, message: `feed ${id} is already ${row.state}` };
+				}
+				try {
+					this.runner.unsubscribe(id);
+					this.notifyStatus();
+					return { ok: true, message: `Cancelled feed ${id}` };
+				} catch (err) {
+					return { ok: false, message: err instanceof Error ? err.message : String(err) };
+				}
+			}
+		}
+
+		return { ok: false, message: `unknown feed "${id}"` };
+	}
+
+	onJobEnded(jobId: string): void {
+		for (const timer of this.timers.values()) {
+			if (timer.isActive && timer.untilJob === jobId) {
+				timer.stop(`until_job:${jobId}`);
+			}
+		}
+		for (const inst of this.adHoc.values()) {
+			if (inst.status === "running" && inst.untilJob === jobId) {
+				this.stopAdHoc(inst, "stopped");
+			}
+		}
+		if (this.runner) {
+			for (const [id, meta] of this.configuredMeta.entries()) {
+				if (meta.untilJob !== jobId) continue;
+				const row = this.runner.status().find((r) => r.id === id);
+				if (row && isActiveStatus(row.state)) {
+					try {
+						this.runner.unsubscribe(id);
+					} catch {
+						// Ignore if already stopped.
+					}
+				}
+			}
+			this.notifyStatus();
+		}
+	}
+
+	async stop(): Promise<void> {
+		for (const timer of this.timers.values()) {
+			timer.stop("shutdown");
+		}
+		this.timers.clear();
+
+		const exits: Promise<void>[] = [];
+		for (const inst of this.adHoc.values()) {
+			if (inst.child || inst.status === "running") {
+				this.stopAdHoc(inst, "stopped");
+				exits.push(inst.exitPromise);
+			} else {
+				this.clearAdHocTimer(inst);
+			}
+		}
+		if (exits.length > 0) {
+			await Promise.all(exits);
+		}
+		this.adHoc.clear();
+
+		if (this.runner) {
+			this.runner.stop();
+			this.runner = null;
+		}
+		this.configuredMeta.clear();
+		this.notifyStatus();
+	}
+
+	private configuredRowToSummary(row: FeedStatusRow): FeedSummary {
+		const meta = this.configuredMeta.get(row.id);
+		const entry = this.entriesByName.get(row.name);
+		const startedAt = meta?.startedAt;
+		const elapsedMs = startedAt !== undefined ? Math.max(0, this.now() - startedAt) : undefined;
+		const summaryParts: string[] = [];
+		if (row.description) summaryParts.push(row.description);
+		if (entry?.optional && row.state === "stopped" && !row.id.includes("[") && !meta?.startedAt) {
+			summaryParts.push("(optional)");
+		}
+		return {
+			id: row.id,
+			name: row.name,
+			scopeKind: "configured",
+			status: row.state,
+			startedAt,
+			elapsedMs,
+			once: meta?.once,
+			untilJob: meta?.untilJob,
+			summary: summaryParts.length > 0 ? summaryParts.join(" ") : undefined,
+		};
+	}
+
+	private configuredRowToInspect(row: FeedStatusRow): FeedInspectInfo {
+		const summary = this.configuredRowToSummary(row);
+		const meta = this.configuredMeta.get(row.id);
+		const entry = this.entriesByName.get(row.name);
+		const detailParts = [`on_idle=${entry?.onIdle ?? "wake"}`];
+		if (entry?.delivery) detailParts.push(`delivery=${entry.delivery}`);
+		if (row.pid !== undefined) detailParts.push(`pid=${row.pid}`);
+		if (row.restarts > 0) detailParts.push(`restarts=${row.restarts}`);
+		if (entry?.scope) detailParts.push(`scope=[${Object.keys(entry.scope).sort().join(",")}]`);
+		return {
+			...summary,
+			deliveries: meta?.deliveries ?? 0,
+			wakes: meta?.wakes ?? 0,
+			pending: row.queued,
+			lastError: row.lastError ?? meta?.lastError,
+			detail: detailParts.join(" "),
+		};
+	}
+
+	private adHocToSummary(inst: AdHocInstance): FeedSummary {
+		const elapsedMs = Math.max(0, this.now() - inst.startedAt);
+		return {
+			id: inst.id,
+			name: inst.name,
+			scopeKind: "ad-hoc",
+			status: inst.status,
+			startedAt: inst.startedAt,
+			elapsedMs,
+			once: inst.once,
+			untilJob: inst.untilJob,
+			summary: inst.lastError ? `error: ${inst.lastError}` : inst.command,
+		};
+	}
+
+	private adHocToInspect(inst: AdHocInstance): FeedInspectInfo {
+		const summary = this.adHocToSummary(inst);
+		return {
+			...summary,
+			deliveries: inst.deliveries,
+			wakes: inst.wakes,
+			maxDeliveries: inst.once ? 1 : inst.maxDeliveries,
+			pending: inst.pending,
+			lastError: inst.lastError,
+			detail: `command=${inst.command}${inst.child?.pid ? ` pid=${inst.child.pid}` : ""}`,
+		};
+	}
+}
