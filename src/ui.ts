@@ -1,5 +1,5 @@
 import type { ExtensionContext, MessageRenderer, Theme } from "@earendil-works/pi-coding-agent";
-import { Box, Text } from "@earendil-works/pi-tui";
+import { Box, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
 	parseFeedContent,
 	parseLegacyEventContent,
@@ -361,7 +361,8 @@ export function createEventMessageRenderer(): MessageRenderer<EventDeliveryDetai
 		box.addChild(new Text(lines.join("\n"), 0, 0));
 		return {
 			render(width: number): string[] {
-				return [...box.render(width)];
+				if (width <= 0) return [];
+				return box.render(width).map((line) => (visibleWidth(line) > width ? truncateToWidth(line, width) : line));
 			},
 			invalidate(): void {
 				box.invalidate();

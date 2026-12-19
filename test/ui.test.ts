@@ -155,6 +155,69 @@ describe("createEventMessageRenderer padding and width", () => {
 			assert.equal(visibleWidth(line), 40);
 		}
 	});
+
+	it("never exceeds terminal width on wide-emoji feed payloads or narrow widths", () => {
+		const emojiPayload = {
+			events: [
+				{
+					author: "umpire-bot[bot]",
+					body: `This PR is marked ready for review. ${"x".repeat(40)} **HOME RUN!** ⚾🎉\n\n#### Plan\n- Check wide emoji wrapping ⚾🎉⚾🎉`,
+				},
+			],
+		};
+		const escapedData = JSON.stringify(emojiPayload)
+			.replaceAll("&", "&amp;")
+			.replaceAll("<", "&lt;")
+			.replaceAll(">", "&gt;")
+			.replaceAll('"', "&quot;");
+		const rawXml = `<feed name="git-feedback"><data>${escapedData}</data>This PR is marked ready... **HOME RUN!** ⚾🎉</feed>`;
+		const parsed = parseFeedContent(rawXml, "git-feedback");
+		const msg = makeMessage(rawXml, {
+			items: [
+				{
+					kind: "feed",
+					seq: 1,
+					id: "git-feedback",
+					feedName: parsed.feedName,
+					body: parsed.body,
+					data: parsed.data,
+				},
+			],
+			count: 1,
+			jobCount: 0,
+			feedCount: 1,
+			trigger: "feed",
+			delivery: "followUp",
+			coalesced: false,
+			wokeIdle: false,
+			unattendedWakeCount: 0,
+			droppedCount: 0,
+		});
+
+		for (const width of [174, 2]) {
+			for (const expanded of [false, true]) {
+				const { lines } = renderCard(msg, { expanded, outputPad: 1, width });
+				for (const line of lines) {
+					assert.ok(
+						visibleWidth(line) <= width,
+						`expected visibleWidth <= ${width} (expanded=${expanded}), got ${visibleWidth(line)} for ${JSON.stringify(line)}`,
+					);
+				}
+			}
+		}
+
+		// Legacy XML fallback path without details at width 174 and 2.
+		for (const width of [174, 2]) {
+			for (const expanded of [false, true]) {
+				const { lines } = renderCard(makeMessage(rawXml, undefined), { expanded, outputPad: 1, width });
+				for (const line of lines) {
+					assert.ok(visibleWidth(line) <= width);
+				}
+			}
+		}
+
+		assert.deepEqual(renderCard(msg, { expanded: false, outputPad: 1, width: 0 }).lines, []);
+	});
 });
 
 describe("createEventMessageRenderer job cards", () => {
