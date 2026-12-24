@@ -1,0 +1,48 @@
+{
+  "name": "@dougbots/poo-tools-opencode",
+  "version": "0.4.0",
+  "description": "poo's async jobs, feeds, scripts, and bash hygiene for OpenCode 2 \u2014 complements the built-in bash tool",
+  "type": "module",
+  "keywords": [
+    "poo",
+    "opencode",
+    "opencode-plugin"
+  ],
+  "author": "Doug Brown",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sdougbrown/poo-tools.git",
+    "directory": "packages/opencode"
+  },
+  "homepage": "https://github.com/sdougbrown/poo-tools#readme",
+  "bugs": {
+    "url": "https://github.com/sdougbrown/poo-tools/issues"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@dougbots/agent-feeds-core": "^0.6.0",
+    "@dougbots/poo-tools-core": "0.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}

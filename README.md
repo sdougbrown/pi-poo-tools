@@ -8,6 +8,7 @@ poo's event-driven async jobs, session services, feeds, saved bash scripts, and 
 |---|---|
 | [`@dougbots/poo-tools-core`](./packages/core) | The engine: bash runner with oppi teardown, bounded jobs and services, coalescing event bus, agent-feeds bridge, timer feed, saved versioned scripts, shell guard, output truncation. Built on [`@dougbots/agent-feeds-core`](https://www.npmjs.com/package/@dougbots/agent-feeds-core). |
 | [`@dougbots/pi-poo-tools`](./packages/pi) | Pi extension: `bash`/`jobs`/`feeds`/`scripts` tools, `/bg` + `ctrl+shift+b`, footer status. Install with `pi install npm:@dougbots/pi-poo-tools`. |
+| [`@dougbots/poo-tools-opencode`](./packages/opencode) | OpenCode 2 plugin: `job`/`jobs`/`feeds`/`scripts` tools complementing the built-in `bash`, with event delivery through the OpenCode session inbox. |
 
 ## Development
 

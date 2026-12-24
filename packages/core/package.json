@@ -40,7 +40,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@dougbots/agent-feeds-core": "^0.5.0"
+    "@dougbots/agent-feeds-core": "^0.6.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

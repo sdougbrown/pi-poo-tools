@@ -4,20 +4,21 @@ import type { FeedEntry, QuestionDecider } from "@dougbots/agent-feeds-core";
 import {
 	BASH_PROMPT_GUIDELINES,
 	buildScriptCommand,
-	checkSleepOrNoop,
-	classifyBashLaunch,
 	createNodeProcessPort,
+	attachBackgroundJob,
+	checkSleepGuard,
 	EventBus,
 	FeedsBridge,
+	validateFeedsParams,
 	FEEDS_PROMPT_GUIDELINES,
-	formatAutoPromotedText,
 	formatDurationBudgetWarning,
-	formatDuplicateJobText,
 	formatFeedInspectText,
-	formatFeedSummaryLine,
-	formatSleepBlockedReason,
-	formatStartedJobText,
+	formatFeedsListText,
+	formatSubscribedText,
+	formatUnknownFeedsActionText,
 	JobManager,
+	prepareJobInvocation,
+	runScriptsAction,
 	JOBS_PROMPT_GUIDELINES,
 	runBash,
 	SCRIPTS_PROMPT_GUIDELINES,
@@ -25,7 +26,6 @@ import {
 	TIMER_FEED_BACKLOG,
 	type EventDeliveryDetails,
 	type EventDeliveryOptions,
-	type JobKind,
 	type PooToolsConfig,
 	type ProcessPort,
 	type RunningBashHandle,
@@ -73,12 +73,6 @@ export interface PooRuntime {
 	readonly eventBus: EventBus;
 	promoteActiveForeground(ctx?: ExtensionContext): number;
 	activeForegroundCount(): number;
-}
-
-function summarizeCommand(command: string, description?: string): string {
-	const raw = description?.trim() || command.trim();
-	const oneLine = raw.replace(/\s+/g, " ");
-	return oneLine.length > 80 ? `${oneLine.slice(0, 77)}...` : oneLine;
 }
 
 function makeWarningDetails(): EventDeliveryDetails {
@@ -305,43 +299,6 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		return count;
 	};
 
-	const wireBackgroundCompletion = (jobId: string, handle: RunningBashHandle, summary: string) => {
-		void handle.completion
-			.then((done) => {
-				jobManager.completeJob({
-					id: jobId,
-					outcome: done.outcome,
-					exitCode: done.exitCode,
-					signal: done.signal,
-					stdout: done.stdout,
-					stderr: done.stderr,
-					summary,
-					truncated: done.truncated,
-					logPath: done.logPath,
-					stderrPath: done.stderrPath,
-				});
-				refreshStatus();
-			})
-			.catch((err) => {
-				markStaleIfError(err);
-			});
-	};
-
-	const buildControlHandle = (handle: RunningBashHandle) => ({
-		cancel: (reason?: "cancelled" | "timed_out") => handle.cancel(reason),
-		detach: () => handle.detach(),
-		pid: handle.pid,
-		timeoutMs: handle.timeoutMs,
-	});
-
-	const checkBashSleepGuard = (rawCommand: string): string | undefined => {
-		if (rawCommand.length === 0 || jobManager.runningBlockingCount() === 0 || config.sleepThresholdS <= 0) {
-			return undefined;
-		}
-		const check = checkSleepOrNoop(rawCommand, config.sleepThresholdS);
-		if (!check.blocked) return undefined;
-		return formatSleepBlockedReason(check.kind, check.detail, jobManager.runningBlockingIds());
-	};
 
 	// Register custom TUI renderer for job/feed event deliveries.
 	pi.registerMessageRenderer(EVENT_CUSTOM_TYPE, createEventMessageRenderer());
@@ -404,52 +361,25 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 				callIdentity = `cmd:${commandToRun}`;
 			}
 
-			// Enforce the sleep/no-op guard inside execute too so saved scripts and
-			// callers that bypass the tool_call hook cannot slip past it.
-			const sleepBlockedReason = checkBashSleepGuard(guardSource);
-			if (sleepBlockedReason !== undefined) {
+			const prepared = prepareJobInvocation({
+				commandToRun,
+				guardSource,
+				callIdentity,
+				description: params.description,
+				background: params.background === true,
+				timeoutSeconds: params.timeout,
+				tool: "bash",
+				config,
+				jobManager,
+			});
+			if (!prepared.ok) {
 				return {
-					content: [{ type: "text", text: sleepBlockedReason }],
+					content: [{ type: "text", text: prepared.text }],
 					isError: true,
 					details: undefined,
 				};
 			}
-
-			const launch = classifyBashLaunch(commandToRun);
-			const effectiveKind: JobKind = launch.kind === "service" ? "service" : "bounded";
-			const startInBackground = params.background === true || launch.kind === "background" || launch.kind === "service";
-			const summary = summarizeCommand(launch.originalCommand, params.description);
-			const requestedTimeoutMs =
-				params.timeout !== undefined && Number.isFinite(params.timeout) && params.timeout > 0
-					? Math.min(config.maxJobTimeoutMs, Math.round(params.timeout * 1000))
-					: undefined;
-			const timeoutMs = effectiveKind === "service" ? (requestedTimeoutMs ?? 0) : (requestedTimeoutMs ?? config.jobTimeoutMs);
-			const callKey = `bash:${effectiveKind}:${callIdentity}`;
-
-			let preRegisteredJobId: string | undefined;
-			if (startInBackground) {
-				const reg = jobManager.registerJob({
-					tool: "bash",
-					kind: effectiveKind,
-					command: launch.command,
-					description: summary,
-					timeoutMs,
-					detachable: effectiveKind === "service",
-					callKey,
-				});
-				if (!reg.ok) {
-					const text =
-						reg.reason === "duplicate" && reg.existingJobId
-							? formatDuplicateJobText(reg.existingJobId, summary)
-							: reg.message;
-					return {
-						content: [{ type: "text", text }],
-						isError: true,
-						details: undefined,
-					};
-				}
-				preRegisteredJobId = reg.record.id;
-			}
+			const { launch, effectiveKind, startInBackground, summary, timeoutMs, preRegisteredJobId } = prepared.job;
 
 			let runResult;
 			try {
@@ -527,64 +457,35 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 			}
 
 			const { handle, autoPromoted } = runResult;
-			if (shuttingDown) {
-				await handle.cancel("cancelled").catch(() => {});
-				if (preRegisteredJobId !== undefined) {
-					jobManager.completeJob({
-						id: preRegisteredJobId,
-						outcome: "cancelled",
-						summary,
-					});
-				}
+			const attached = await attachBackgroundJob({
+				tool: "bash",
+				jobManager,
+				job: prepared.job,
+				handle,
+				autoPromoted,
+				shuttingDown,
+				autoBgMs: config.autoBgMs,
+				onCompleted: () => refreshStatus(),
+				onError: (err) => markStaleIfError(err),
+			});
+			if (attached.cancelled) {
 				return {
 					content: [{ type: "text", text: "Command cancelled during session shutdown." }],
 					isError: true,
 					details: undefined,
 				};
 			}
-			let jobId: string;
-			if (preRegisteredJobId !== undefined) {
-				jobId = preRegisteredJobId;
-				jobManager.updateJob(jobId, {
-					pid: handle.pid,
-					logPath: handle.logPath,
-					stderrPath: handle.stderrPath,
-					timeoutMs: handle.timeoutMs,
-					detachable: effectiveKind === "service",
-					handle: buildControlHandle(handle),
-				});
-			} else {
-				const reg = jobManager.registerJob({
-					tool: "bash",
-					kind: effectiveKind,
-					command: launch.command,
-					description: summary,
-					timeoutMs: handle.timeoutMs,
-					pid: handle.pid,
-					logPath: handle.logPath,
-					stderrPath: handle.stderrPath,
-					detachable: false,
-					autoPromoted,
-					callKey,
-					handle: buildControlHandle(handle),
-				});
-				if (!reg.ok) {
-					await handle.cancel("cancelled");
-					return {
-						content: [{ type: "text", text: reg.message }],
-						isError: true,
-						details: undefined,
-					};
-				}
-				jobId = reg.record.id;
+			if (attached.isError === true) {
+				return {
+					content: [{ type: "text", text: attached.text }],
+					isError: true,
+					details: undefined,
+				};
 			}
-
-			wireBackgroundCompletion(jobId, handle, summary);
 			refreshStatus();
 
-			const text = autoPromoted
-				? formatAutoPromotedText(jobId, summary, config.autoBgMs)
-				: formatStartedJobText(jobId, summary, effectiveKind);
+			const text = attached.text;
+			const jobId = attached.jobId;
 
 			const structuredContent: Record<string, string | number | boolean> = {
 				output: text,
@@ -673,70 +574,26 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			setLastCtx(ctx);
 			const rawAction = (params.action as string | undefined) ?? "list";
-			const hasSubscribeArgs =
-				params.feed !== undefined ||
-				params.scope !== undefined ||
-				params.once !== undefined ||
-				params.until_job !== undefined ||
-				params.command !== undefined ||
-				params.saved !== undefined ||
-				params.args !== undefined ||
-				params.input !== undefined;
+			const paramError = validateFeedsParams(params);
+			if (paramError !== undefined) {
+				return {
+					content: [{ type: "text", text: paramError }],
+					isError: true,
+					details: undefined,
+				};
+			}
 
 			switch (rawAction) {
 				case "list": {
-					if (params.id !== undefined) {
-						return {
-							content: [{ type: "text", text: 'feeds: action "list" does not accept "id".' }],
-							isError: true,
-							details: undefined,
-						};
-					}
-					if (hasSubscribeArgs) {
-						return {
-							content: [
-								{
-									type: "text",
-									text: 'feeds: action "list" does not accept subscribe parameters (feed, scope, once, until_job, command, saved, args, input).',
-								},
-							],
-							isError: true,
-							details: undefined,
-						};
-					}
-					const nowMs = now();
 					const activeFeeds = feedsBridge.listActiveAndRecent();
 					const available = feedsBridge.availableSubscribableFeeds();
-					const sections: string[] = [];
-					if (activeFeeds.length === 0) {
-						sections.push("Active/recent feeds:\n(none)");
-					} else {
-						sections.push(`Active/recent feeds:\n${activeFeeds.map((f) => formatFeedSummaryLine(f, nowMs)).join("\n")}`);
-					}
-					const availableLines = available.map((entry) => {
-						const scopePart = entry.scopeFields && entry.scopeFields.length > 0 ? ` (scope: ${entry.scopeFields.join(", ")})` : "";
-						const descPart = entry.description ? ` — ${entry.description}` : "";
-						return `${entry.name}${scopePart}${descPart}`;
-					});
-					sections.push(`Available feeds to subscribe:\n${availableLines.join("\n")}`);
+					const text = formatFeedsListText({ activeFeeds, available, nowMs: now() });
 					return {
-						content: [{ type: "text", text: sections.join("\n\n") }],
+						content: [{ type: "text", text }],
 						details: { action: "list", feeds: activeFeeds, available },
 					};
 				}
 				case "inspect": {
-					if (hasSubscribeArgs) {
-						return {
-							content: [
-								{
-									type: "text",
-									text: 'feeds: action "inspect" only accepts "id".',
-								},
-							],
-							isError: true,
-							details: undefined,
-						};
-					}
 					const id = params.id?.trim();
 					if (!id) {
 						return {
@@ -759,18 +616,6 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 					};
 				}
 				case "cancel": {
-					if (hasSubscribeArgs) {
-						return {
-							content: [
-								{
-									type: "text",
-									text: 'feeds: action "cancel" only accepts "id".',
-								},
-							],
-							isError: true,
-							details: undefined,
-						};
-					}
 					const id = params.id?.trim();
 					if (!id) {
 						return {
@@ -788,52 +633,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 					};
 				}
 				case "subscribe": {
-					if (params.id !== undefined) {
-						return {
-							content: [
-								{
-									type: "text",
-									text: 'feeds: action "subscribe" does not accept "id" (use "feed" to name a configured/built-in feed, or "command"/"saved" for an ad-hoc feed).',
-								},
-							],
-							isError: true,
-							details: undefined,
-						};
-					}
-					const hasFeed = params.feed !== undefined && params.feed.trim().length > 0;
-					const hasCommand = params.command !== undefined && params.command.trim().length > 0;
-					const hasSaved = params.saved !== undefined && params.saved.trim().length > 0;
-					const sources = [hasFeed ? "feed" : null, hasCommand ? "command" : null, hasSaved ? "saved" : null].filter(
-						(s) => s !== null,
-					);
-					if (sources.length !== 1) {
-						return {
-							content: [{ type: "text", text: "Provide exactly one of `feed`, `command`, or `saved`." }],
-							isError: true,
-							details: undefined,
-						};
-					}
-					if (params.args !== undefined && !hasSaved) {
-						return {
-							content: [{ type: "text", text: 'feeds: "args" is only valid with "saved".' }],
-							isError: true,
-							details: undefined,
-						};
-					}
-					if (params.input !== undefined && hasFeed) {
-						return {
-							content: [{ type: "text", text: 'feeds: "input" is only valid with "command" or "saved".' }],
-							isError: true,
-							details: undefined,
-						};
-					}
-					if (params.scope !== undefined && !hasFeed) {
-						return {
-							content: [{ type: "text", text: 'feeds: "scope" is only valid with "feed".' }],
-							isError: true,
-							details: undefined,
-						};
-					}
+					const hasSaved = typeof params.saved === "string" && params.saved.trim().length > 0;
 
 					let command: string | undefined = params.command;
 					let label: string | undefined;
@@ -871,12 +671,16 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 						};
 					}
 
-					const extras: string[] = [];
-					if (params.once) extras.push("once: stops after first delivery");
-					if (params.until_job) extras.push(`until_job: auto-stops when ${params.until_job} ends`);
-					const suffix = extras.length > 0 ? ` (${extras.join("; ")})` : "";
 					return {
-						content: [{ type: "text", text: `Subscribed ${sub.scopeKind} feed ${sub.id}${suffix}.` }],
+						content: [
+							{
+								type: "text",
+								text: formatSubscribedText(sub, {
+									once: params.once as boolean | undefined,
+									untilJob: params.until_job as string | undefined,
+								}),
+							},
+						],
 						details: { action: "subscribe", id: sub.id, scopeKind: sub.scopeKind, existing: sub.existing === true },
 					};
 				}
@@ -885,7 +689,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 						content: [
 							{
 								type: "text",
-								text: `feeds: unknown action ${JSON.stringify(rawAction)}; expected one of list, inspect, subscribe, cancel.`,
+								text: formatUnknownFeedsActionText(rawAction),
 							},
 						],
 						isError: true,
@@ -921,64 +725,20 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			setLastCtx(ctx);
-			const action = params.action ?? "list";
-			switch (action) {
-				case "list": {
-					const records = scriptStore.list();
-					if (records.length === 0) {
-						return { content: [{ type: "text", text: "No saved scripts in this session." }], details: { scripts: [] } };
-					}
-					const lines = records.map(
-						(r) => `${r.name} · r${r.revision} · ${r.sha256.slice(0, 8)}${r.description ? ` · ${r.description}` : ""}`,
-					);
-					return { content: [{ type: "text", text: lines.join("\n") }], details: { scripts: records } };
-				}
-				case "save": {
-					const res = scriptStore.save({
-						name: params.name ?? "",
-						source: params.source ?? "",
-						description: params.description,
-					});
-					if (!res.ok) {
-						return { content: [{ type: "text", text: res.message }], isError: true, details: undefined };
-					}
-					pi.appendEntry(SCRIPTS_ENTRY_TYPE, scriptStore.exportState());
-					return {
-						content: [
-							{
-								type: "text",
-								text: `${res.changed ? "Saved" : "Unchanged"} script ${res.record.name} (r${res.record.revision}, sha256:${res.record.sha256.slice(0, 8)}).`,
-							},
-						],
-						details: { record: res.record, changed: res.changed },
-					};
-				}
-				case "inspect": {
-					if (!params.name) {
-						return { content: [{ type: "text", text: "`name` is required for scripts(action=\"inspect\")." }], isError: true, details: undefined };
-					}
-					const rec = scriptStore.inspect(params.name);
-					if (!rec) {
-						return { content: [{ type: "text", text: `Unknown script "${params.name}".` }], isError: true, details: undefined };
-					}
-					const header = `${rec.name} · r${rec.revision} · sha256:${rec.sha256}${rec.description ? ` · ${rec.description}` : ""}`;
-					return { content: [{ type: "text", text: `${header}\n\n${rec.source}` }], details: { record: rec } };
-				}
-				case "remove": {
-					if (!params.name) {
-						return { content: [{ type: "text", text: "`name` is required for scripts(action=\"remove\")." }], isError: true, details: undefined };
-					}
-					const res = scriptStore.remove(params.name);
-					if (!res.ok) {
-						return { content: [{ type: "text", text: res.message }], isError: true, details: undefined };
-					}
-					pi.appendEntry(SCRIPTS_ENTRY_TYPE, scriptStore.exportState());
-					return {
-						content: [{ type: "text", text: `Removed script ${res.record.name} (last revision r${res.record.revision}).` }],
-						details: { record: res.record },
-					};
-				}
+			const result = await runScriptsAction(scriptStore, params, {
+				persist: () => pi.appendEntry(SCRIPTS_ENTRY_TYPE, scriptStore.exportState()),
+			});
+			if (result.isError === true) {
+				return { content: [{ type: "text", text: result.text }], isError: true, details: undefined };
 			}
+			let details: unknown;
+			if (result.records !== undefined) details = { scripts: result.records };
+			else if (result.changed !== undefined) details = { record: result.record, changed: result.changed };
+			else if (result.record !== undefined) details = { record: result.record };
+			return {
+				content: [{ type: "text", text: result.text }],
+				details,
+			};
 		},
 	});
 
@@ -1089,7 +849,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		if (isToolCallEventType("bash", event)) {
 			const rawCommand = event.input.command;
 			if (typeof rawCommand === "string") {
-				const reason = checkBashSleepGuard(rawCommand);
+				const reason = checkSleepGuard(rawCommand, jobManager, config);
 				if (reason !== undefined) {
 					return { block: true, reason };
 				}
