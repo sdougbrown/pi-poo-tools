@@ -937,7 +937,18 @@ describe("pi-poo-tools stale ctx shutdown safety", () => {
 		process.on("uncaughtException", onException);
 		try {
 			await fn();
-			await new Promise((r) => setTimeout(r, 20));
+			// Keep the window open until the error channel stays quiet across
+			// consecutive idle ticks: a deferred macrotask or timer-scheduled
+			// cleanup that reports later than a fixed settle delay still lands
+			// here instead of leaking past the assertion. A bounded tick
+			// budget keeps a continuously-erroring run from hanging the suite.
+			let quietTicks = 0;
+			let totalTicks = 0;
+			while (quietTicks < 3 && totalTicks < 150) {
+				await new Promise((r) => setTimeout(r, 20));
+				totalTicks += 1;
+				quietTicks = errors.length > 0 ? 0 : quietTicks + 1;
+			}
 		} finally {
 			process.off("unhandledRejection", onRejection);
 			process.off("uncaughtException", onException);

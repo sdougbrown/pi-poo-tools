@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { describe, it } from "node:test";
 
 import { createNodeProcessPort } from "../src/types.ts";
@@ -77,7 +78,29 @@ describe("createNodeProcessPort", () => {
 
 	it("isAlive reports false for a pid that does not exist (ESRCH path)", () => {
 		const port = createNodeProcessPort();
-		// Linux pid_max caps at 4194304; this pid is never allocated here.
-		assert.equal(port.isAlive(4_194_303), false);
+		// Scan /proc for a pid that is not allocated; a hardcoded high pid
+		// can legitimately exist (pids wrap the full pid_max range), which
+		// would flip this assertion without any code change.
+		if (!existsSync("/proc")) return; // ESRCH-after-exit is covered above
+		let unused = -1;
+		for (let candidate = 300_000; candidate < 4_194_304; candidate += 977) {
+			if (!existsSync(`/proc/${candidate}`)) {
+				unused = candidate;
+				break;
+			}
+		}
+		assert.notEqual(unused, -1, "no unallocated pid found in the scan range");
+		assert.equal(port.isAlive(unused), false);
+	});
+
+	it("reports spawn failures through onError when the command does not exist", async () => {
+		const port = createNodeProcessPort();
+		const proc = port.spawn("poo-tools-definitely-not-a-command", [], { stdio: ["ignore", "ignore", "ignore"] });
+		assert.equal(proc.pid, undefined);
+		const failure = await new Promise<Error>((resolve) => {
+			proc.onError((err) => resolve(err));
+		});
+		assert.ok(failure instanceof Error);
+		assert.match(failure.message, /not a command|ENOENT|spawn/i);
 	});
 });
