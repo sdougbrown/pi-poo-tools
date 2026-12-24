@@ -3,6 +3,29 @@ import { OUTPUT_MAX_BYTES, OUTPUT_MAX_LINES, TAIL_MAX_BYTES, TAIL_MAX_LINES, typ
 
 const DEFAULT_HEAD_RATIO = 1 / 3;
 
+/**
+ * One duration formatter for the whole package — coaching prose, job
+ * listings, and feed status lines render the same elapsed time the same
+ * way ("2m30s", "27m", "1h5m", "2.5s", "500ms").
+ */
+export function formatDuration(ms: number): string {
+	if (!Number.isFinite(ms) || ms <= 0) return "0ms";
+	if (ms < 1000) return `${Math.round(ms)}ms`;
+	const totalSeconds = ms / 1000;
+	if (totalSeconds < 60) {
+		return Number.isInteger(totalSeconds) ? `${totalSeconds}s` : `${totalSeconds.toFixed(1)}s`;
+	}
+	const wholeSeconds = Math.round(totalSeconds);
+	const hours = Math.floor(wholeSeconds / 3600);
+	const minutes = Math.floor((wholeSeconds % 3600) / 60);
+	const seconds = wholeSeconds % 60;
+	const parts: string[] = [];
+	if (hours > 0) parts.push(`${hours}h`);
+	if (minutes > 0) parts.push(`${minutes}m`);
+	if (seconds > 0) parts.push(`${seconds}s`);
+	return parts.join("");
+}
+
 function collapseCrFrames(line: string): string {
 	if (!line.includes("\r")) return line;
 	let end = line.length;

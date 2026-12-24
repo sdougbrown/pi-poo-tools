@@ -292,7 +292,7 @@ describe("createEventMessageRenderer job cards", () => {
 		});
 		const failed = renderCard(failedMsg, { expanded: false, width: 80 });
 		const failedText = failed.lines.join("\n");
-		assert.match(failedText, /✗ j21 · bash · 2\.0s · failed · exit 2/);
+		assert.match(failedText, /✗ j21 · bash · 2s · failed · exit 2/);
 		assert.match(failedText, /boom <detail> & "more"/);
 		assert.ok(failed.theme.fgCalls.some((c) => c.color === "error" && c.text.includes("✗ j21")));
 

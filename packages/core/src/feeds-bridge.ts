@@ -1,4 +1,5 @@
 import { StringDecoder } from "node:string_decoder";
+import { formatDuration } from "./output.ts";
 import {
 	discoverManifestPaths,
 	FeedRunner,
@@ -84,17 +85,8 @@ export interface AvailableConfiguredFeed {
 	scopeFields?: string[];
 }
 
-export function formatDuration(ms: number): string {
-	const safe = Math.max(0, Math.round(ms));
-	if (safe < 1000) return `${safe}ms`;
-	if (safe < 60_000) return `${(safe / 1000).toFixed(1)}s`;
-	const totalSeconds = Math.floor(safe / 1000);
-	const hours = Math.floor(totalSeconds / 3600);
-	const minutes = Math.floor((totalSeconds % 3600) / 60);
-	const seconds = totalSeconds % 60;
-	if (hours > 0) return `${hours}h${String(minutes).padStart(2, "0")}m`;
-	return `${minutes}m${String(seconds).padStart(2, "0")}s`;
-}
+// formatDuration lives in output.ts — one implementation for coaching
+// prose, job listings, and feed status lines.
 
 export function formatFeedSummaryLine(feed: FeedSummary, nowMs: number): string {
 	const elapsed = feed.elapsedMs ?? (feed.startedAt !== undefined ? Math.max(0, nowMs - feed.startedAt) : undefined);
