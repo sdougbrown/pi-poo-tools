@@ -111,6 +111,6 @@ jobs:
             if npm show "$PKG@$VERSION" version > /dev/null 2>&1; then
               echo "$PKG@$VERSION already published, skipping"
             else
-              npm publish "$PKG_DIR" --provenance --access public --tag "$TAG"
+              npm publish "./$PKG_DIR" --provenance --access public --tag "$TAG"
             fi
           done
