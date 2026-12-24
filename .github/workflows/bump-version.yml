@@ -48,12 +48,53 @@ jobs:
         env:
           BUMP_TYPE: ${{ steps.bump.outputs.bump_type }}
         run: |
-          npm version "$BUMP_TYPE" --no-git-tag-version
-          NEW_VERSION=$(node -p "require('./package.json').version")
+          node <<'NODE'
+          const fs = require('node:fs');
+          const isMinor = process.env.BUMP_TYPE === 'minor';
+          const next = (v) => {
+            const parts = v.split('.').map(Number);
+            if (isMinor) { parts[1] += 1; parts[2] = 0; } else { parts[2] += 1; }
+            return parts.join('.');
+          };
+          const read = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
+          const write = (p, data) => fs.writeFileSync(p, JSON.stringify(data, null, 2) + '\n');
+          const SEMVER = /^\d+\.\d+\.\d+$/;
+          const packagePaths = ['packages/core/package.json', 'packages/pi/package.json'];
+          const rootPath = 'package.json';
+          const packages = packagePaths.map(read);
+          // Prerelease versions carry suffixes the lockstep arithmetic cannot
+          // read (0.5.0-alpha.1 would bump to 0.5.NaN.1). Refuse and let the
+          // operator bump manually.
+          for (const pkg of packages) {
+            if (!SEMVER.test(pkg.version)) {
+              console.error(`refusing to bump: ${pkg.name}@${pkg.version} is not a plain semver release`);
+              process.exit(1);
+            }
+          }
+          const core = packages[0];
+          core.version = next(core.version);
+          if (!SEMVER.test(core.version)) {
+            console.error(`refusing to write invalid version ${core.version}`);
+            process.exit(1);
+          }
+          for (const pkg of packages.slice(1)) {
+            pkg.version = core.version; // lockstep with core
+            if (pkg.dependencies && pkg.dependencies['@dougbots/poo-tools-core'] !== undefined) {
+              pkg.dependencies['@dougbots/poo-tools-core'] = core.version;
+            }
+          }
+          for (let i = 0; i < packagePaths.length; i++) write(packagePaths[i], packages[i]);
+          const root = read(rootPath);
+          root.version = core.version;
+          write(rootPath, root);
+          console.log(core.version);
+          NODE
+          npm install --package-lock-only
+          NEW_VERSION=$(node -p "require('./packages/pi/package.json').version")
           {
             echo "version=${NEW_VERSION}"
             echo "branch_name=version/v${NEW_VERSION}"
-            echo "commit_message=🌱 bump: v${NEW_VERSION}"
+            echo "commit_message=🌱 bump: packages v${NEW_VERSION}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Create pull request
@@ -68,7 +109,7 @@ jobs:
             This PR was created automatically by the **Bump version** workflow.
 
             - Bump type: ${{ steps.bump.outputs.bump_type }}
-            - Package: v${{ steps.versioning.outputs.version }}
+            - Packages: @dougbots/poo-tools-core, @dougbots/poo-tools-opencode, and @dougbots/pi-poo-tools v${{ steps.versioning.outputs.version }} (lockstep; each package's dependency on core moves with it)
           branch: ${{ steps.versioning.outputs.branch_name }}
           base: main
           draft: true

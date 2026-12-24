@@ -53,17 +53,22 @@ jobs:
           })();
           const isZeroSha = !before || /^0+$/.test(before);
 
-          const current = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
-          const previous = (() => {
-            if (isZeroSha) return null;
-            try {
-              return JSON.parse(
-                execFileSync('git', ['show', `${before}:package.json`], { encoding: 'utf8' })
-              ).version;
-            } catch {
-              return null;
-            }
-          })();
+          // Lockstep versions: any package version changing triggers publish.
+          const packages = ['packages/core/package.json', 'packages/pi/package.json'];
+          const current = packages
+            .map((p) => JSON.parse(fs.readFileSync(p, 'utf8')).version)
+            .join('/');
+          const previous = isZeroSha
+            ? null
+            : (() => {
+                try {
+                  return packages
+                    .map((p) => JSON.parse(execFileSync('git', ['show', `${before}:${p}`], { encoding: 'utf8' })).version)
+                    .join('/');
+                } catch {
+                  return null;
+                }
+              })();
 
           console.log(`changed=${previous === null || current !== previous}`);
           NODE
@@ -90,14 +95,22 @@ jobs:
           npm install -g npm@latest
           npm --version
 
-      - name: Publish @dougbots/pi-poo-tools
+      - name: Install workspace dependencies
+        run: npm ci
+
+      - name: Build @dougbots/poo-tools-core
+        run: npm run build -w @dougbots/poo-tools-core
+
+      - name: Publish packages (core first, then the pi adapter that depends on it)
         run: |
-          VERSION=$(node -p "require('./package.json').version")
-          PKG=$(node -p "require('./package.json').name")
-          TAG="latest"
-          if echo "$VERSION" | grep -q "-"; then TAG="alpha"; fi
-          if npm show "$PKG@$VERSION" version > /dev/null 2>&1; then
-            echo "$PKG@$VERSION already published, skipping"
-          else
-            npm publish --provenance --access public --tag "$TAG"
-          fi
+          for PKG_DIR in packages/core packages/pi; do
+            VERSION=$(node -p "require('./$PKG_DIR/package.json').version")
+            PKG=$(node -p "require('./$PKG_DIR/package.json').name")
+            TAG="latest"
+            if echo "$VERSION" | grep -q "-"; then TAG="alpha"; fi
+            if npm show "$PKG@$VERSION" version > /dev/null 2>&1; then
+              echo "$PKG@$VERSION already published, skipping"
+            else
+              npm publish "$PKG_DIR" --provenance --access public --tag "$TAG"
+            fi
+          done

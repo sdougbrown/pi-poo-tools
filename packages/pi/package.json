@@ -1,0 +1,67 @@
+{
+  "name": "@dougbots/pi-poo-tools",
+  "version": "0.4.0",
+  "description": "Event-driven async jobs, feeds, scripts, and bash hygiene from poo (gopoo.dev) for Pi",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-extension"
+  ],
+  "author": "Doug Brown",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sdougbrown/poo-tools.git",
+    "directory": "packages/pi"
+  },
+  "homepage": "https://github.com/sdougbrown/poo-tools#readme",
+  "bugs": {
+    "url": "https://github.com/sdougbrown/poo-tools/issues"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@dougbots/agent-feeds-core": "^0.5.0",
+    "@dougbots/poo-tools-core": "0.4.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.4.0",
+    "@types/node": "^22.0.0",
+    "typebox": "1.3.27",
+    "typescript": "^5.8.0"
+  }
+}

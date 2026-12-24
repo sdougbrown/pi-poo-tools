@@ -1,66 +1,15 @@
 {
-  "name": "@dougbots/pi-poo-tools",
+  "name": "poo-tools",
   "version": "0.4.0",
-  "description": "Event-driven async jobs, feeds, scripts, and bash hygiene from poo (gopoo.dev) for Pi",
+  "private": true,
   "type": "module",
-  "keywords": [
-    "pi-package",
-    "pi",
-    "pi-extension"
-  ],
-  "author": "Doug Brown",
-  "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/sdougbrown/pi-poo-tools.git"
-  },
-  "homepage": "https://github.com/sdougbrown/pi-poo-tools#readme",
-  "bugs": {
-    "url": "https://github.com/sdougbrown/pi-poo-tools/issues"
-  },
-  "engines": {
-    "node": ">=22.19.0"
-  },
-  "pi": {
-    "extensions": [
-      "./src/index.ts"
-    ]
-  },
-  "exports": {
-    ".": "./src/index.ts"
-  },
-  "files": [
-    "src",
-    "README.md",
-    "LICENSE"
+  "workspaces": [
+    "packages/*"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.ts",
-    "check": "npm run typecheck && npm test"
-  },
-  "publishConfig": {
-    "access": "public"
-  },
-  "dependencies": {
-    "@dougbots/agent-feeds-core": "^0.5.0"
-  },
-  "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-agent-core": "*",
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-tui": "*",
-    "typebox": "*"
-  },
-  "peerDependenciesMeta": {
-    "@earendil-works/pi-coding-agent": {
-      "optional": true
-    }
-  },
-  "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.4.0",
-    "@types/node": "^22.0.0",
-    "typebox": "1.3.27",
-    "typescript": "^5.8.0"
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "npm run build -w @dougbots/poo-tools-core && npm run typecheck --workspaces --if-present",
+    "test": "npm run build -w @dougbots/poo-tools-core && npm run test --workspaces --if-present",
+    "check": "npm run build -w @dougbots/poo-tools-core && npm run typecheck --workspaces --if-present && npm run test --workspaces --if-present"
   }
 }

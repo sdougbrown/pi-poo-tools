@@ -4,7 +4,7 @@ import os from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it, mock } from "node:test";
-import { readPiPooToolsSettings, readPooToolsSettings, resolveAgentDir, resolveConfig } from "../src/settings.ts";
+import { PI_ENV_PREFIX, readPiPooToolsSettings, readPooToolsSettings, resolveAgentDir, resolvePiConfig } from "../src/settings.ts";
 import {
 	DEFAULT_AUTO_BG_MS,
 	DEFAULT_JOB_TIMEOUT_MS,
@@ -13,9 +13,9 @@ import {
 	DEFAULT_MAX_UNATTENDED_WAKES,
 	DEFAULT_ON_IDLE,
 	DEFAULT_SLEEP_THRESHOLD_S,
-	MAX_FEED_INSTANCES,
 	loadConfig,
-} from "../src/types.ts";
+	MAX_FEED_INSTANCES,
+} from "@dougbots/poo-tools-core";
 
 const tempDirs: string[] = [];
 
@@ -57,7 +57,7 @@ describe("resolveAgentDir", () => {
 			assert.equal(resolveAgentDir({ PI_CODING_AGENT_DIR: "~/custom-pi" }), undefined);
 			assert.equal(resolveAgentDir({ PI_CODING_AGENT_DIR: "/opt/pi-agent" }), "/opt/pi-agent");
 			assert.deepEqual(readPooToolsSettings({ env: {}, cwd }), { maxFeeds: 9 });
-			assert.equal(resolveConfig({ env: {}, cwd }).maxFeeds, 9);
+			assert.equal(resolvePiConfig({}, { env: {}, cwd }).maxFeeds, 9);
 		} finally {
 			homedirMock.mock.restore();
 		}
@@ -82,7 +82,7 @@ describe("pooTools settings resolution", () => {
 			},
 		});
 
-		const cfg = resolveConfig({ env: { PI_CODING_AGENT_DIR: agentDir }, cwd });
+		const cfg = resolvePiConfig({}, { env: { PI_CODING_AGENT_DIR: agentDir }, cwd });
 		assert.deepEqual(cfg, {
 			showHints: false,
 			autoBgMs: 0,
@@ -116,7 +116,7 @@ describe("pooTools settings resolution", () => {
 			},
 		});
 
-		const cfg = resolveConfig({ env: {}, agentDir, cwd });
+		const cfg = resolvePiConfig({}, { env: {}, agentDir, cwd });
 		assert.equal(cfg.showHints, false);
 		assert.equal(cfg.maxRunning, 10);
 		assert.equal(cfg.maxFeeds, 12);
@@ -143,7 +143,7 @@ describe("pooTools settings resolution", () => {
 
 		// Unset/empty PI_POO_HINT respects showHints: false from settings.json.
 		for (const unset of [undefined, "", "   "]) {
-			const cfg = resolveConfig({
+			const cfg = resolvePiConfig({}, {
 				env: { PI_POO_HINT: unset, PI_POO_MAX_FEEDS: "20" },
 				agentDir,
 				cwd,
@@ -155,19 +155,19 @@ describe("pooTools settings resolution", () => {
 
 		// PI_POO_HINT=1 / true overrides showHints: false.
 		for (const truthy of ["1", "true", " TRUE "]) {
-			assert.equal(resolveConfig({ env: { PI_POO_HINT: truthy }, agentDir, cwd }).showHints, true);
+			assert.equal(resolvePiConfig({}, { env: { PI_POO_HINT: truthy }, agentDir, cwd }).showHints, true);
 		}
 
 		// PI_POO_HINT=0 / false overrides showHints: true.
 		writeSettings(join(cwd, ".pi"), { pooTools: { showHints: true } });
 		for (const falsy of ["0", "false", " FALSE "]) {
-			assert.equal(resolveConfig({ env: { PI_POO_HINT: falsy }, agentDir, cwd }).showHints, false);
+			assert.equal(resolvePiConfig({}, { env: { PI_POO_HINT: falsy }, agentDir, cwd }).showHints, false);
 		}
 
 		// Invalid PI_POO_HINT falls through to settings.json rather than clobbering it.
-		assert.equal(resolveConfig({ env: { PI_POO_HINT: "maybe" }, agentDir, cwd }).showHints, true);
+		assert.equal(resolvePiConfig({}, { env: { PI_POO_HINT: "maybe" }, agentDir, cwd }).showHints, true);
 		writeSettings(join(cwd, ".pi"), {});
-		assert.equal(resolveConfig({ env: { PI_POO_HINT: "maybe" }, agentDir, cwd }).showHints, false);
+		assert.equal(resolvePiConfig({}, { env: { PI_POO_HINT: "maybe" }, agentDir, cwd }).showHints, false);
 	});
 
 	it("handles missing, malformed JSON, BOM-prefixed JSON, and non-object pooTools safely", () => {
@@ -191,10 +191,10 @@ describe("pooTools settings resolution", () => {
 			showHints: true,
 		};
 
-		assert.deepEqual(resolveConfig({ env: {}, agentDir: missingDir }), defaults);
-		assert.deepEqual(resolveConfig({ env: {}, agentDir: malformedDir }), defaults);
-		assert.deepEqual(resolveConfig({ env: {}, agentDir: arrayDir }), defaults);
-		assert.equal(resolveConfig({ env: {}, agentDir: bomDir }).maxFeeds, 7);
+		assert.deepEqual(resolvePiConfig({}, { env: {}, agentDir: missingDir }), defaults);
+		assert.deepEqual(resolvePiConfig({}, { env: {}, agentDir: malformedDir }), defaults);
+		assert.deepEqual(resolvePiConfig({}, { env: {}, agentDir: arrayDir }), defaults);
+		assert.equal(resolvePiConfig({}, { env: {}, agentDir: bomDir }).maxFeeds, 7);
 	});
 
 	it("ignores out-of-range and wrong-typed fields without clobbering valid user values", () => {
@@ -241,11 +241,11 @@ describe("pooTools settings resolution", () => {
 		});
 
 		// loadConfig enforces int >= 1 for maxRunning and maxFeeds on env too.
-		assert.equal(loadConfig({ PI_POO_MAX_RUNNING: "0" }).maxRunning, DEFAULT_MAX_RUNNING);
-		assert.equal(loadConfig({ PI_POO_MAX_FEEDS: "0" }).maxFeeds, MAX_FEED_INSTANCES);
+		assert.equal(loadConfig({ PI_POO_MAX_RUNNING: "0" }, undefined, { envPrefix: PI_ENV_PREFIX }).maxRunning, DEFAULT_MAX_RUNNING);
+		assert.equal(loadConfig({ PI_POO_MAX_FEEDS: "0" }, undefined, { envPrefix: PI_ENV_PREFIX }).maxFeeds, MAX_FEED_INSTANCES);
 		// loadConfig with explicit settings object is pure and respects PI_POO_HINT fallthrough.
-		assert.equal(loadConfig({}, { showHints: false }).showHints, false);
-		assert.equal(loadConfig({ PI_POO_HINT: "1" }, { showHints: false }).showHints, true);
+		assert.equal(loadConfig({}, { showHints: false }, { envPrefix: PI_ENV_PREFIX }).showHints, false);
+		assert.equal(loadConfig({ PI_POO_HINT: "1" }, { showHints: false }, { envPrefix: PI_ENV_PREFIX }).showHints, true);
 	});
 
 	it("readPiPooToolsSettings handles missing, throwing, and valid pi.getSettings()", () => {

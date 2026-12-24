@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import type { EventDeliveryDetails } from "../src/event-bus.ts";
-import { EVENT_CUSTOM_TYPE, parseFeedContent, parseLegacyEventContent } from "../src/event-bus.ts";
+import { type EventDeliveryDetails, parseFeedContent, parseLegacyEventContent } from "@dougbots/poo-tools-core";
+import { EVENT_CUSTOM_TYPE } from "../src/index.ts";
 import { createEventMessageRenderer } from "../src/ui.ts";
 
 type EventCustomMessage = Parameters<ReturnType<typeof createEventMessageRenderer>>[0];
@@ -293,7 +293,7 @@ describe("createEventMessageRenderer job cards", () => {
 		});
 		const failed = renderCard(failedMsg, { expanded: false, width: 80 });
 		const failedText = failed.lines.join("\n");
-		assert.match(failedText, /✗ j21 · bash · 2\.0s · failed · exit 2/);
+		assert.match(failedText, /✗ j21 · bash · 2s · failed · exit 2/);
 		assert.match(failedText, /boom <detail> & "more"/);
 		assert.ok(failed.theme.fgCalls.some((c) => c.color === "error" && c.text.includes("✗ j21")));
 

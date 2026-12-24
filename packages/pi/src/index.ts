@@ -1,43 +1,46 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FeedEntry, QuestionDecider } from "@dougbots/agent-feeds-core";
-import { isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
-import { runBash, type RunningBashHandle } from "./bash-runner.ts";
 import {
 	BASH_PROMPT_GUIDELINES,
+	buildScriptCommand,
+	checkSleepOrNoop,
+	classifyBashLaunch,
+	createNodeProcessPort,
+	EventBus,
+	FeedsBridge,
 	FEEDS_PROMPT_GUIDELINES,
 	formatAutoPromotedText,
 	formatDurationBudgetWarning,
 	formatDuplicateJobText,
+	formatFeedInspectText,
+	formatFeedSummaryLine,
 	formatSleepBlockedReason,
 	formatStartedJobText,
+	JobManager,
 	JOBS_PROMPT_GUIDELINES,
+	runBash,
 	SCRIPTS_PROMPT_GUIDELINES,
-} from "./coaching.ts";
-import {
-	EVENT_CUSTOM_TYPE,
-	EventBus,
+	ScriptStore,
 	TIMER_FEED_BACKLOG,
 	type EventDeliveryDetails,
 	type EventDeliveryOptions,
-} from "./event-bus.ts";
-import { FeedsBridge, formatFeedInspectText, formatFeedSummaryLine } from "./feeds-bridge.ts";
-import { JobManager } from "./job-manager.ts";
-import { buildScriptCommand, ScriptStore } from "./scripts-store.ts";
-import { checkSleepOrNoop, classifyBashLaunch } from "./shell-guard.ts";
-import type { TimerHandleLike } from "./timer-feed.ts";
-import { readPiPooToolsSettings, resolveConfig } from "./settings.ts";
-import {
-	createNodeProcessPort,
 	type JobKind,
 	type PooToolsConfig,
 	type ProcessPort,
+	type RunningBashHandle,
 	type ScriptRecord,
-} from "./types.ts";
+	type TimerHandleLike,
+} from "@dougbots/poo-tools-core";
+import { isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { resolvePiConfig, resolvePiFilesConfig } from "./settings.ts";
 import { createEventMessageRenderer, isStaleContextError, setForegroundHint, updateStatusBar } from "./ui.ts";
 
 const SCRIPTS_ENTRY_TYPE = "pi-poo-scripts";
+/** The custom message type pi persists and renders delivered events under.
+ * Kept stable for themes and restored sessions from earlier versions. */
+export const EVENT_CUSTOM_TYPE = "pi-poo-tools";
 const BASH_OUTPUT_SCHEMA = Type.Object({
 	output: Type.String(),
 	truncated: Type.Boolean(),
@@ -112,7 +115,10 @@ function isScriptRecordArray(value: unknown): value is ScriptRecord[] {
  */
 export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): PooRuntime {
 	const explicitConfig = deps?.config !== undefined;
-	const config: PooToolsConfig = deps?.config ?? resolveConfig({ env: process.env });
+	// Construction reads settings files only: pi.getSettings() must not be
+	// called during extension loading. session_start re-resolves and prefers
+	// the API once the session is live.
+	const config: PooToolsConfig = deps?.config ?? resolvePiFilesConfig({ env: process.env });
 	const port = deps?.processPort ?? createNodeProcessPort();
 	const now = deps?.now ?? (() => port.now());
 	const spillDir = deps?.spillDir ?? join(tmpdir(), "pi-poo-tools", `pid-${process.pid}`);
@@ -222,7 +228,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 				return false;
 			}
 		},
-	});
+	}, { customType: EVENT_CUSTOM_TYPE });
 	eventBus.setFeedMaxPending("timer", TIMER_FEED_BACKLOG);
 
 	const jobManager = new JobManager({
@@ -1008,10 +1014,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		isCompacting = false;
 		lastCtx = ctx;
 		if (!explicitConfig) {
-			const piSettings = readPiPooToolsSettings(pi);
-			const nextConfig = piSettings.found
-				? resolveConfig({ env: process.env, settings: piSettings.settings })
-				: resolveConfig({ env: process.env, cwd: ctx.cwd });
+			const nextConfig = resolvePiConfig(pi, { env: process.env, cwd: ctx.cwd });
 			Object.assign(config, nextConfig);
 		}
 		if (event.reason !== "reload") {

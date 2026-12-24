@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
 	DEFAULT_FEED_BACKLOG,
-	EVENT_CUSTOM_TYPE,
+	DEFAULT_EVENT_CUSTOM_TYPE,
 	EventBus,
 	TIMER_FEED_BACKLOG,
 	formatBatch,
@@ -86,7 +86,7 @@ describe("EventBus streaming delivery", () => {
 
 		assert.equal(fake.sent.length, 1);
 		const msg = fake.sent[0]!;
-		assert.equal(msg.options.customType, EVENT_CUSTOM_TYPE);
+		assert.equal(msg.options.customType, DEFAULT_EVENT_CUSTOM_TYPE);
 		assert.equal(msg.options.display, true);
 		assert.equal(msg.options.deliverAs, "followUp");
 		assert.equal(msg.options.triggerTurn, true);

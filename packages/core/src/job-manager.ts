@@ -1,5 +1,5 @@
-import { formatDuration, formatFeedInspectText, formatFeedSummaryLine } from "./feeds-bridge.ts";
-import { readBoundedTail } from "./output.ts";
+import { formatFeedInspectText, formatFeedSummaryLine } from "./feeds-bridge.ts";
+import { formatDuration, readBoundedTail } from "./output.ts";
 import {
 	TAIL_MAX_BYTES,
 	TAIL_MAX_LINES,

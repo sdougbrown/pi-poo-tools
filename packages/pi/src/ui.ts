@@ -1,15 +1,15 @@
 import type { ExtensionContext, MessageRenderer, Theme } from "@earendil-works/pi-coding-agent";
 import { Box, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
+	formatDuration,
 	parseFeedContent,
 	parseLegacyEventContent,
 	type EventDeliveryDetails,
 	type EventDisplayItem,
 	type FeedDisplayItem,
 	type JobDisplayItem,
-} from "./event-bus.ts";
-import { formatDuration } from "./feeds-bridge.ts";
-import type { JobOutcome } from "./types.ts";
+	type JobOutcome,
+} from "@dougbots/poo-tools-core";
 
 export const STATUS_KEY = "poo";
 export const HINT_WIDGET_KEY = "poo-hint";

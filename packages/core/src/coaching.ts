@@ -1,3 +1,4 @@
+import { formatDuration } from "./output.ts";
 import type { JobKind } from "./types.ts";
 
 export const BASH_PROMPT_GUIDELINES: string[] = [
@@ -27,24 +28,6 @@ export const SCRIPTS_PROMPT_GUIDELINES: string[] = [
 	"Use scripts to save, list, inspect, or remove named versioned bash scripts for this session.",
 	'Pass saved to bash or feeds(action="subscribe", ...) to run a saved script; each launch pins the resolved revision.',
 ];
-
-function formatDuration(ms: number): string {
-	if (!Number.isFinite(ms) || ms <= 0) return "0ms";
-	if (ms < 1000) return `${Math.round(ms)}ms`;
-	const totalSeconds = ms / 1000;
-	if (totalSeconds < 60) {
-		return Number.isInteger(totalSeconds) ? `${totalSeconds}s` : `${totalSeconds.toFixed(1)}s`;
-	}
-	const wholeSeconds = Math.round(totalSeconds);
-	const hours = Math.floor(wholeSeconds / 3600);
-	const minutes = Math.floor((wholeSeconds % 3600) / 60);
-	const seconds = wholeSeconds % 60;
-	const parts: string[] = [];
-	if (hours > 0) parts.push(`${hours}h`);
-	if (minutes > 0) parts.push(`${minutes}m`);
-	if (seconds > 0) parts.push(`${seconds}s`);
-	return parts.join("");
-}
 
 function formatIds(ids: readonly string[]): string {
 	return ids.join(", ");

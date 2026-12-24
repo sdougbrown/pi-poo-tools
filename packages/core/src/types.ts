@@ -122,23 +122,28 @@ export function parsePooToolsSettings(raw: unknown): PooToolsSettings {
 /**
  * Resolve config from defaults, an optional `settings` object (e.g. `pooTools` from
  * Pi `settings.json`), and `env` overrides. Precedence: `env` > `settings` > defaults.
- * Pure: never reads from disk.
+ * Pure: never reads from disk. `opts.envPrefix` selects the env namespace —
+ * the harness-neutral default is `POO_TOOLS_`; the pi adapter passes its
+ * legacy `PI_POO_` namespace explicitly.
  */
 export function loadConfig(
 	env: Readonly<Record<string, string | undefined>> = process.env,
 	settings?: unknown,
+	opts: { envPrefix?: string } = {},
 ): PooToolsConfig {
+	const prefix = opts.envPrefix ?? "POO_TOOLS_";
+	const envValue = (suffix: string) => env[`${prefix}${suffix}`];
 	const base = { ...defaultConfig(), ...parsePooToolsSettings(settings) };
 	return {
-		autoBgMs: parseTimeoutMs(env.PI_POO_AUTO_BG_MS, base.autoBgMs),
-		jobTimeoutMs: parseTimeoutMs(env.PI_POO_JOB_TIMEOUT_MS, base.jobTimeoutMs),
-		maxJobTimeoutMs: parseTimeoutMs(env.PI_POO_MAX_JOB_TIMEOUT_MS, base.maxJobTimeoutMs),
-		maxRunning: parsePositiveInt(env.PI_POO_MAX_RUNNING, base.maxRunning),
-		maxFeeds: parsePositiveInt(env.PI_POO_MAX_FEEDS, base.maxFeeds),
-		sleepThresholdS: parseNonNegativeInt(env.PI_POO_SLEEP_THRESHOLD_S, base.sleepThresholdS),
-		maxUnattendedWakes: parseNonNegativeInt(env.PI_POO_MAX_UNATTENDED_WAKES, base.maxUnattendedWakes),
-		onIdle: parseOnIdle(env.PI_POO_ON_IDLE, base.onIdle),
-		showHints: parseEnvHint(env.PI_POO_HINT, base.showHints),
+		autoBgMs: parseTimeoutMs(envValue("AUTO_BG_MS"), base.autoBgMs),
+		jobTimeoutMs: parseTimeoutMs(envValue("JOB_TIMEOUT_MS"), base.jobTimeoutMs),
+		maxJobTimeoutMs: parseTimeoutMs(envValue("MAX_JOB_TIMEOUT_MS"), base.maxJobTimeoutMs),
+		maxRunning: parsePositiveInt(envValue("MAX_RUNNING"), base.maxRunning),
+		maxFeeds: parsePositiveInt(envValue("MAX_FEEDS"), base.maxFeeds),
+		sleepThresholdS: parseNonNegativeInt(envValue("SLEEP_THRESHOLD_S"), base.sleepThresholdS),
+		maxUnattendedWakes: parseNonNegativeInt(envValue("MAX_UNATTENDED_WAKES"), base.maxUnattendedWakes),
+		onIdle: parseOnIdle(envValue("ON_IDLE"), base.onIdle),
+		showHints: parseEnvHint(envValue("HINT"), base.showHints),
 	};
 }
 
