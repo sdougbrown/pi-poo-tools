@@ -312,6 +312,12 @@ export function createPooPlugin(ctx: any, deps?: PooPluginDeps): PooPlugin {
 	}
 
 	async function teardown(sessionID: string): Promise<void> {
+		// Per-session caches drop their entries whether or not a runtime ever
+		// existed — the plugin runs in a long-lived server process, and
+		// finished sessions (including rejected subagent candidates) must not
+		// leave entries behind.
+		sessionCwds.delete(sessionID)
+		candidateCache.delete(sessionID)
 		const rt = sessions.get(sessionID)
 		if (!rt) return
 		rt.shuttingDown = true

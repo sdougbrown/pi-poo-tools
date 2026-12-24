@@ -9,6 +9,7 @@ import {
 	checkSleepGuard,
 	EventBus,
 	FeedsBridge,
+	validateFeedsParams,
 	FEEDS_PROMPT_GUIDELINES,
 	formatDurationBudgetWarning,
 	formatFeedInspectText,
@@ -570,37 +571,17 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			setLastCtx(ctx);
 			const rawAction = (params.action as string | undefined) ?? "list";
-			const hasSubscribeArgs =
-				params.feed !== undefined ||
-				params.scope !== undefined ||
-				params.once !== undefined ||
-				params.until_job !== undefined ||
-				params.command !== undefined ||
-				params.saved !== undefined ||
-				params.args !== undefined ||
-				params.input !== undefined;
+			const paramError = validateFeedsParams(params);
+			if (paramError !== undefined) {
+				return {
+					content: [{ type: "text", text: paramError }],
+					isError: true,
+					details: undefined,
+				};
+			}
 
 			switch (rawAction) {
 				case "list": {
-					if (params.id !== undefined) {
-						return {
-							content: [{ type: "text", text: 'feeds: action "list" does not accept "id".' }],
-							isError: true,
-							details: undefined,
-						};
-					}
-					if (hasSubscribeArgs) {
-						return {
-							content: [
-								{
-									type: "text",
-									text: 'feeds: action "list" does not accept subscribe parameters (feed, scope, once, until_job, command, saved, args, input).',
-								},
-							],
-							isError: true,
-							details: undefined,
-						};
-					}
 					const nowMs = now();
 					const activeFeeds = feedsBridge.listActiveAndRecent();
 					const available = feedsBridge.availableSubscribableFeeds();
@@ -622,18 +603,6 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 					};
 				}
 				case "inspect": {
-					if (hasSubscribeArgs) {
-						return {
-							content: [
-								{
-									type: "text",
-									text: 'feeds: action "inspect" only accepts "id".',
-								},
-							],
-							isError: true,
-							details: undefined,
-						};
-					}
 					const id = params.id?.trim();
 					if (!id) {
 						return {
@@ -656,18 +625,6 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 					};
 				}
 				case "cancel": {
-					if (hasSubscribeArgs) {
-						return {
-							content: [
-								{
-									type: "text",
-									text: 'feeds: action "cancel" only accepts "id".',
-								},
-							],
-							isError: true,
-							details: undefined,
-						};
-					}
 					const id = params.id?.trim();
 					if (!id) {
 						return {
@@ -685,52 +642,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 					};
 				}
 				case "subscribe": {
-					if (params.id !== undefined) {
-						return {
-							content: [
-								{
-									type: "text",
-									text: 'feeds: action "subscribe" does not accept "id" (use "feed" to name a configured/built-in feed, or "command"/"saved" for an ad-hoc feed).',
-								},
-							],
-							isError: true,
-							details: undefined,
-						};
-					}
-					const hasFeed = params.feed !== undefined && params.feed.trim().length > 0;
-					const hasCommand = params.command !== undefined && params.command.trim().length > 0;
-					const hasSaved = params.saved !== undefined && params.saved.trim().length > 0;
-					const sources = [hasFeed ? "feed" : null, hasCommand ? "command" : null, hasSaved ? "saved" : null].filter(
-						(s) => s !== null,
-					);
-					if (sources.length !== 1) {
-						return {
-							content: [{ type: "text", text: "Provide exactly one of `feed`, `command`, or `saved`." }],
-							isError: true,
-							details: undefined,
-						};
-					}
-					if (params.args !== undefined && !hasSaved) {
-						return {
-							content: [{ type: "text", text: 'feeds: "args" is only valid with "saved".' }],
-							isError: true,
-							details: undefined,
-						};
-					}
-					if (params.input !== undefined && hasFeed) {
-						return {
-							content: [{ type: "text", text: 'feeds: "input" is only valid with "command" or "saved".' }],
-							isError: true,
-							details: undefined,
-						};
-					}
-					if (params.scope !== undefined && !hasFeed) {
-						return {
-							content: [{ type: "text", text: 'feeds: "scope" is only valid with "feed".' }],
-							isError: true,
-							details: undefined,
-						};
-					}
+					const hasSaved = typeof params.saved === "string" && params.saved.trim().length > 0;
 
 					let command: string | undefined = params.command;
 					let label: string | undefined;

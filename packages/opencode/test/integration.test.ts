@@ -285,6 +285,59 @@ describe("poo-tools-opencode plugin", () => {
 		await poo.stop()
 	})
 
+	it("runs foreground jobs with output and error mapping, and saved scripts with pinned identity", async () => {
+		const mock = makeMockCtx()
+		cleanups.push(() => rmSync(mock.dir, { recursive: true, force: true }))
+		const poo = createPooPlugin((mock as any).pluginCtx, { env: {}, feedEntries: [] })
+
+		// Foreground, default mode: output returns inline, no error.
+		const ok = await callTool(mock, "job", { command: "echo fg-marker" }, "ses_fg")
+		assert.equal(ok.isError, false)
+		assert.match(String(ok.content), /fg-marker/)
+
+		// Failing foreground command: error flag and outcome text.
+		const failed = await callTool(mock, "job", { command: "exit 3" }, "ses_fg")
+		assert.equal(failed.isError, true)
+		assert.match(String(failed.content), /failed|exit/i)
+
+		// Saved-script path: resolve, pin revision, execute with args.
+		const saved = await callTool(mock, "scripts", { action: "save", name: "greet", source: 'echo "hello $1"' }, "ses_fg")
+		assert.match(String(saved.content), /Saved script greet/)
+		const ran = await callTool(mock, "job", { saved: "greet", args: ["saved-marker"] }, "ses_fg")
+		assert.equal(ran.isError, false)
+		assert.match(String(ran.content), /hello saved-marker/)
+
+		// The sleep guard reads the SCRIPT's source, not the bare name: a
+		// saved long-sleep is blocked while a bounded job runs.
+		const blocker = await callTool(mock, "job", { command: "node -e \"setTimeout(() => {}, 60000)\"", background: true, description: "blocker" }, "ses_fg")
+		assert.equal(blocker.isError, undefined)
+		const savedSleep = await callTool(mock, "scripts", { action: "save", name: "napper", source: "sleep 45" }, "ses_fg")
+		assert.match(String(savedSleep.content), /Saved script napper/)
+		const blocked = await callTool(mock, "job", { saved: "napper" }, "ses_fg")
+		assert.equal(blocked.isError, true)
+		assert.match(String(blocked.content), /sleep/i)
+
+		// An identical saved relaunch while the first still runs hits the
+		// duplicate guard on the saved identity (name@revision + args).
+		const savedWait = await callTool(mock, "scripts", { action: "save", name: "waiter", source: "d=0; while [ $d -lt 60 ]; do sleep 1; d=$((d+1)); done" }, "ses_fg")
+		assert.match(String(savedWait.content), /Saved script waiter/)
+		const first = await callTool(mock, "job", { saved: "waiter", background: true }, "ses_fg")
+		assert.equal(first.isError, undefined)
+		const second = await callTool(mock, "job", { saved: "waiter", background: true }, "ses_fg")
+		assert.equal(second.isError, true)
+		assert.match(String(second.content), /duplicate call refused/)
+		assert.match(String(second.content), /j\d+/)
+
+		// Cleanup: cancel the still-running jobs so the suite exits promptly.
+		const list = await callTool(mock, "jobs", { action: "list" }, "ses_fg")
+		const jobs = await poo.getRuntime("ses_fg")
+		for (const record of jobs.jobManager.listJobs()) {
+			if (record.status === "running") await callTool(mock, "jobs", { action: "cancel", job: record.id }, "ses_fg")
+		}
+		void list
+		await poo.stop()
+	})
+
 	it("rejects cross-field feeds params the way pi does (shared validator)", async () => {
 		const mock = makeMockCtx()
 		cleanups.push(() => rmSync(mock.dir, { recursive: true, force: true }))
