@@ -33,6 +33,13 @@ function formatIds(ids: readonly string[]): string {
 	return ids.join(", ");
 }
 
+/** One-line command summary shown in job listings and start confirmations. */
+export function summarizeCommand(command: string, description?: string): string {
+	const raw = description?.trim() || command.trim();
+	const oneLine = raw.replace(/\s+/g, " ");
+	return oneLine.length > 80 ? `${oneLine.slice(0, 77)}...` : oneLine;
+}
+
 export function formatStartedJobText(id: string, summary: string, kind: JobKind): string {
 	if (kind === "service") {
 		return `[started service ${id} · ${summary}; it runs for this session and does not keep the run open. Use jobs(action="inspect", job="${id}") to check readiness, jobs(action="detach", job="${id}") to keep it after session close, or jobs(action="cancel", job="${id}") to stop it]`;

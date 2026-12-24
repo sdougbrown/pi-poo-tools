@@ -54,7 +54,7 @@ jobs:
           const isZeroSha = !before || /^0+$/.test(before);
 
           // Lockstep versions: any package version changing triggers publish.
-          const packages = ['packages/core/package.json', 'packages/pi/package.json'];
+          const packages = ['packages/core/package.json', 'packages/opencode/package.json', 'packages/pi/package.json'];
           const current = packages
             .map((p) => JSON.parse(fs.readFileSync(p, 'utf8')).version)
             .join('/');
@@ -101,9 +101,9 @@ jobs:
       - name: Build @dougbots/poo-tools-core
         run: npm run build -w @dougbots/poo-tools-core
 
-      - name: Publish packages (core first, then the pi adapter that depends on it)
+      - name: Publish packages (core first, then the adapters that depend on it)
         run: |
-          for PKG_DIR in packages/core packages/pi; do
+          for PKG_DIR in packages/core packages/opencode packages/pi; do
             VERSION=$(node -p "require('./$PKG_DIR/package.json').version")
             PKG=$(node -p "require('./$PKG_DIR/package.json').name")
             TAG="latest"

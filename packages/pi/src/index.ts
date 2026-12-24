@@ -22,6 +22,7 @@ import {
 	runBash,
 	SCRIPTS_PROMPT_GUIDELINES,
 	ScriptStore,
+	summarizeCommand,
 	TIMER_FEED_BACKLOG,
 	type EventDeliveryDetails,
 	type EventDeliveryOptions,
@@ -73,12 +74,6 @@ export interface PooRuntime {
 	readonly eventBus: EventBus;
 	promoteActiveForeground(ctx?: ExtensionContext): number;
 	activeForegroundCount(): number;
-}
-
-function summarizeCommand(command: string, description?: string): string {
-	const raw = description?.trim() || command.trim();
-	const oneLine = raw.replace(/\s+/g, " ");
-	return oneLine.length > 80 ? `${oneLine.slice(0, 77)}...` : oneLine;
 }
 
 function makeWarningDetails(): EventDeliveryDetails {
