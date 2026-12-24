@@ -285,6 +285,25 @@ describe("poo-tools-opencode plugin", () => {
 		await poo.stop()
 	})
 
+	it("rejects cross-field feeds params the way pi does (shared validator)", async () => {
+		const mock = makeMockCtx()
+		cleanups.push(() => rmSync(mock.dir, { recursive: true, force: true }))
+		const poo = createPooPlugin((mock as any).pluginCtx, { env: {}, feedEntries: [] })
+
+		const withInput = await callTool(mock, "feeds", { action: "subscribe", feed: "timer", input: "x" }, "ses_x")
+		assert.equal(withInput.isError, true)
+		assert.match(String(withInput.content), /"input" is only valid with "command" or "saved"/)
+
+		const withArgs = await callTool(mock, "feeds", { action: "subscribe", command: "echo hi", args: ["a"] }, "ses_x")
+		assert.equal(withArgs.isError, true)
+		assert.match(String(withArgs.content), /"args" is only valid with "saved"/)
+
+		const withIdOnList = await callTool(mock, "feeds", { action: "list", id: "feed:timer" }, "ses_x")
+		assert.equal(withIdOnList.isError, true)
+		assert.match(String(withIdOnList.content), /"list" does not accept "id"/)
+		await poo.stop()
+	})
+
 	it("starts a runtime from a user prompt event but not from this plugin's own deliveries", async () => {
 		const mock = makeMockCtx()
 		cleanups.push(() => rmSync(mock.dir, { recursive: true, force: true }))

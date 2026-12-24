@@ -24,27 +24,22 @@ import { join, resolve as resolvePath, sep as pathSep } from "node:path"
 import type { FeedEntry } from "@dougbots/agent-feeds-core"
 import {
 	buildScriptCommand,
-	checkSleepOrNoop,
-	classifyBashLaunch,
 	createNodeProcessPort,
 	EventBus,
 	FeedsBridge,
-	formatAutoPromotedText,
-	formatDuplicateJobText,
+	attachBackgroundJob,
 	formatDurationBudgetWarning,
 	formatFeedInspectText,
 	formatFeedSummaryLine,
-	formatSleepBlockedReason,
-	formatStartedJobText,
 	JobManager,
+	prepareJobInvocation,
 	resolveConfig,
 	runBash,
 	ScriptStore,
-	summarizeCommand,
 	TIMER_FEED_BACKLOG,
+	validateFeedsParams,
 	type EventDeliverySink,
 	type FeedQueueItem,
-	type JobKind,
 	type JobResultPayload,
 	type PooToolsConfig,
 	type ProcessPort,
@@ -66,15 +61,6 @@ function isOwnDelivery(text: unknown): boolean {
 		typeof text === "string" &&
 		(text.startsWith("<job ") || text.startsWith("<feed ") || text.startsWith("[duration warning: "))
 	)
-}
-
-function sleepGuardReason(rt: SessionRuntime, rawCommand: string): string | undefined {
-	if (rawCommand.length === 0 || rt.jobManager.runningBlockingCount() === 0 || rt.config.sleepThresholdS <= 0) {
-		return undefined
-	}
-	const check = checkSleepOrNoop(rawCommand, rt.config.sleepThresholdS)
-	if (!check.blocked) return undefined
-	return formatSleepBlockedReason(check.kind, check.detail, rt.jobManager.runningBlockingIds())
 }
 
 interface SessionRuntime {
@@ -261,8 +247,7 @@ export function createPooPlugin(ctx: any, deps?: PooPluginDeps): PooPlugin {
 		rt.jobManager = new JobManager({
 			config,
 			now,
-			onJobCompleted(payload: JobResultPayload) {
-				if (rt.shuttingDown) return
+			onJobCompleted(payload: JobResultPayload) {				if (rt.shuttingDown) return
 				rt.eventBus.enqueueJob(payload, {
 					delivery: "steer",
 					onIdle: config.onIdle,
@@ -344,36 +329,6 @@ export function createPooPlugin(ctx: any, deps?: PooPluginDeps): PooPlugin {
 		return rt.scriptStore.resolve(saved)
 	}
 
-	// The JobManager kills through this handle: without it, actionCancel and
-	// shutdown(keepRunning:false) only mark the job cancelled while the
-	// process runs on, and actionDetach is always rejected (pi does the same
-	// wiring in its buildControlHandle).
-	const buildControlHandle = (handle: RunningBashHandle) => ({
-		cancel: (reason?: "cancelled" | "timed_out") => handle.cancel(reason),
-		detach: () => handle.detach(),
-		pid: handle.pid,
-		timeoutMs: handle.timeoutMs,
-	})
-
-	function wireBackgroundCompletion(rt: SessionRuntime, jobId: string, handle: RunningBashHandle, summary: string) {
-		void handle.completion
-			.then((done) => {
-				rt.jobManager.completeJob({
-					id: jobId,
-					outcome: done.outcome,
-					exitCode: done.exitCode,
-					signal: done.signal,
-					stdout: done.stdout,
-					stderr: done.stderr,
-					summary,
-					truncated: done.truncated,
-					logPath: done.logPath,
-					stderrPath: done.stderrPath,
-				})
-			})
-			.catch(() => {})
-	}
-
 	// --- Tools -----------------------------------------------------------
 
 	async function executeJob(params: Record<string, unknown>, context: any) {
@@ -404,44 +359,21 @@ export function createPooPlugin(ctx: any, deps?: PooPluginDeps): PooPlugin {
 			callIdentity = `cmd:${commandToRun}`
 		}
 
-		const sleepBlocked = sleepGuardReason(rt, guardSource)
-		if (sleepBlocked !== undefined) {
-			return { content: sleepBlocked, isError: true }
+		const prepared = prepareJobInvocation({
+			commandToRun,
+			guardSource,
+			callIdentity,
+			description: params.description as string | undefined,
+			background: params.background === true,
+			timeoutSeconds: params.timeout as number | undefined,
+			tool: "job",
+			config: rt.config,
+			jobManager: rt.jobManager,
+		})
+		if (!prepared.ok) {
+			return { content: prepared.text, isError: true }
 		}
-
-		const launch = classifyBashLaunch(commandToRun)
-		const effectiveKind: JobKind = launch.kind === "service" ? "service" : "bounded"
-		const startInBackground =
-			params.background === true || launch.kind === "background" || launch.kind === "service"
-		const summary = summarizeCommand(launch.originalCommand, params.description as string | undefined)
-		const requestedTimeoutMs =
-			typeof params.timeout === "number" && Number.isFinite(params.timeout) && params.timeout > 0
-				? Math.min(rt.config.maxJobTimeoutMs, Math.round(params.timeout * 1000))
-				: undefined
-		const timeoutMs =
-			effectiveKind === "service" ? (requestedTimeoutMs ?? 0) : (requestedTimeoutMs ?? rt.config.jobTimeoutMs)
-		const callKey = `job:${effectiveKind}:${callIdentity}`
-
-		let preRegisteredJobId: string | undefined
-		if (startInBackground) {
-			const reg = rt.jobManager.registerJob({
-				tool: "job",
-				kind: effectiveKind,
-				command: launch.command,
-				description: summary,
-				timeoutMs,
-				detachable: effectiveKind === "service",
-				callKey,
-			})
-			if (!reg.ok) {
-				const text =
-					reg.reason === "duplicate" && reg.existingJobId
-						? formatDuplicateJobText(reg.existingJobId, summary)
-						: reg.message
-				return { content: text, isError: true }
-			}
-			preRegisteredJobId = reg.record!.id
-		}
+		const { launch, effectiveKind, startInBackground, summary, timeoutMs, preRegisteredJobId } = prepared.job
 
 		let runResult
 		try {
@@ -498,52 +430,22 @@ export function createPooPlugin(ctx: any, deps?: PooPluginDeps): PooPlugin {
 		}
 
 		const { handle, autoPromoted } = runResult
-		if (rt.shuttingDown || disposed) {
-			await handle.cancel("cancelled").catch(() => {})
-			if (preRegisteredJobId !== undefined) {
-				rt.jobManager.completeJob({ id: preRegisteredJobId, outcome: "cancelled", summary })
-			}
+		const attached = await attachBackgroundJob({
+			tool: "job",
+			jobManager: rt.jobManager,
+			job: prepared.job,
+			handle,
+			autoPromoted,
+			shuttingDown: rt.shuttingDown || disposed,
+			autoBgMs: rt.config.autoBgMs,
+		})
+		if (attached.cancelled) {
 			return { content: "Command cancelled during session teardown.", isError: true }
 		}
-		let jobId: string
-		if (preRegisteredJobId !== undefined) {
-			jobId = preRegisteredJobId
-			rt.jobManager.updateJob(jobId, {
-				pid: handle.pid,
-				logPath: handle.logPath,
-				stderrPath: handle.stderrPath,
-				timeoutMs: handle.timeoutMs,
-				detachable: effectiveKind === "service",
-				handle: buildControlHandle(handle),
-			})
-		} else {
-			const reg = rt.jobManager.registerJob({
-				tool: "job",
-				kind: effectiveKind,
-				command: launch.command,
-				description: summary,
-				timeoutMs: handle.timeoutMs,
-				pid: handle.pid,
-				logPath: handle.logPath,
-				stderrPath: handle.stderrPath,
-				detachable: false,
-				autoPromoted,
-				callKey,
-				handle: buildControlHandle(handle),
-			})
-			if (!reg.ok) {
-				await handle.cancel("cancelled")
-				return { content: reg.message, isError: true }
-			}
-			jobId = reg.record!.id
+		if (attached.isError === true) {
+			return { content: attached.text, isError: true }
 		}
-
-		wireBackgroundCompletion(rt, jobId, handle, summary)
-
-		const text = autoPromoted
-			? formatAutoPromotedText(jobId, summary, rt.config.autoBgMs)
-			: formatStartedJobText(jobId, summary, effectiveKind)
-		return { content: text }
+		return { content: attached.text }
 	}
 
 	async function executeJobs(params: Record<string, unknown>, context: any) {
@@ -601,6 +503,10 @@ export function createPooPlugin(ctx: any, deps?: PooPluginDeps): PooPlugin {
 	async function executeFeeds(params: Record<string, unknown>, context: any) {
 		const rt = await getRuntime(context.sessionID)
 		const rawAction = (params.action as string | undefined) ?? "list"
+		// Shared contract with pi: the two hosts reject the same invalid
+		// inputs with the same messages (core owns the validator).
+		const invalid = validateFeedsParams(params)
+		if (invalid !== undefined) return { content: invalid, isError: true }
 		switch (rawAction) {
 			case "list": {
 				const activeFeeds = rt.feedsBridge.listActiveAndRecent()

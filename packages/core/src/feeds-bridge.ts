@@ -173,6 +173,57 @@ function formatTimerInstanceId(schedule: string, once: boolean, untilJob: string
 }
 
 /**
+ * Shared parameter validation for the feeds tool contract. Both adapters (pi,
+ * OpenCode) call this before dispatching so the two hosts reject the same
+ * invalid inputs with the same messages. Returns the error text, or undefined
+ * when the parameters are valid for the action.
+ */
+export function validateFeedsParams(params: Record<string, unknown>): string | undefined {
+	const action = (params.action as string | undefined) ?? "list";
+	const hasSubscribeArgs =
+		params.feed !== undefined ||
+		params.scope !== undefined ||
+		params.once !== undefined ||
+		params.until_job !== undefined ||
+		params.command !== undefined ||
+		params.saved !== undefined ||
+		params.args !== undefined ||
+		params.input !== undefined;
+	switch (action) {
+		case "list":
+			if (params.id !== undefined) return 'feeds: action "list" does not accept "id".';
+			if (hasSubscribeArgs) {
+				return 'feeds: action "list" does not accept subscribe parameters (feed, scope, once, until_job, command, saved, args, input).';
+			}
+			return undefined;
+		case "inspect":
+			if (hasSubscribeArgs) return 'feeds: action "inspect" only accepts "id".';
+			return undefined;
+		case "cancel":
+			if (hasSubscribeArgs) return 'feeds: action "cancel" only accepts "id".';
+			return undefined;
+		case "subscribe":
+			if (params.id !== undefined) {
+				return 'feeds: action "subscribe" does not accept "id" (use "feed" to name a configured/built-in feed, or "command"/"saved" for an ad-hoc feed).';
+			}
+			const hasFeed = typeof params.feed === "string" && params.feed.trim().length > 0;
+			const hasCommand = typeof params.command === "string" && params.command.trim().length > 0;
+			const hasSaved = typeof params.saved === "string" && params.saved.trim().length > 0;
+			const sources = [hasFeed ? "feed" : null, hasCommand ? "command" : null, hasSaved ? "saved" : null].filter(
+				(s) => s !== null,
+			);
+			if (sources.length !== 1) return "Provide exactly one of `feed`, `command`, or `saved`.";
+			if (params.args !== undefined && !hasSaved) return 'feeds: "args" is only valid with "saved".';
+			if (params.input !== undefined && hasFeed) return 'feeds: "input" is only valid with "command" or "saved".';
+			if (params.scope !== undefined && !hasFeed) return 'feeds: "scope" is only valid with "feed".';
+			return undefined;
+		default:
+			// Unknown actions are each host's error path; nothing to validate.
+			return undefined;
+	}
+}
+
+/**
  * Unified feeds manager implementing `FeedProvider` on top of `@dougbots/agent-feeds-core`.
  *
  * Manages three feed kinds under one shared instance cap (defaults to `MAX_FEED_INSTANCES = 32`, configurable via `maxFeeds`):

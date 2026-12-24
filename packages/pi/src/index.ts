@@ -4,29 +4,24 @@ import type { FeedEntry, QuestionDecider } from "@dougbots/agent-feeds-core";
 import {
 	BASH_PROMPT_GUIDELINES,
 	buildScriptCommand,
-	checkSleepOrNoop,
-	classifyBashLaunch,
 	createNodeProcessPort,
+	attachBackgroundJob,
+	checkSleepGuard,
 	EventBus,
 	FeedsBridge,
 	FEEDS_PROMPT_GUIDELINES,
-	formatAutoPromotedText,
 	formatDurationBudgetWarning,
-	formatDuplicateJobText,
 	formatFeedInspectText,
 	formatFeedSummaryLine,
-	formatSleepBlockedReason,
-	formatStartedJobText,
 	JobManager,
+	prepareJobInvocation,
 	JOBS_PROMPT_GUIDELINES,
 	runBash,
 	SCRIPTS_PROMPT_GUIDELINES,
 	ScriptStore,
-	summarizeCommand,
 	TIMER_FEED_BACKLOG,
 	type EventDeliveryDetails,
 	type EventDeliveryOptions,
-	type JobKind,
 	type PooToolsConfig,
 	type ProcessPort,
 	type RunningBashHandle,
@@ -300,43 +295,6 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		return count;
 	};
 
-	const wireBackgroundCompletion = (jobId: string, handle: RunningBashHandle, summary: string) => {
-		void handle.completion
-			.then((done) => {
-				jobManager.completeJob({
-					id: jobId,
-					outcome: done.outcome,
-					exitCode: done.exitCode,
-					signal: done.signal,
-					stdout: done.stdout,
-					stderr: done.stderr,
-					summary,
-					truncated: done.truncated,
-					logPath: done.logPath,
-					stderrPath: done.stderrPath,
-				});
-				refreshStatus();
-			})
-			.catch((err) => {
-				markStaleIfError(err);
-			});
-	};
-
-	const buildControlHandle = (handle: RunningBashHandle) => ({
-		cancel: (reason?: "cancelled" | "timed_out") => handle.cancel(reason),
-		detach: () => handle.detach(),
-		pid: handle.pid,
-		timeoutMs: handle.timeoutMs,
-	});
-
-	const checkBashSleepGuard = (rawCommand: string): string | undefined => {
-		if (rawCommand.length === 0 || jobManager.runningBlockingCount() === 0 || config.sleepThresholdS <= 0) {
-			return undefined;
-		}
-		const check = checkSleepOrNoop(rawCommand, config.sleepThresholdS);
-		if (!check.blocked) return undefined;
-		return formatSleepBlockedReason(check.kind, check.detail, jobManager.runningBlockingIds());
-	};
 
 	// Register custom TUI renderer for job/feed event deliveries.
 	pi.registerMessageRenderer(EVENT_CUSTOM_TYPE, createEventMessageRenderer());
@@ -399,52 +357,25 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 				callIdentity = `cmd:${commandToRun}`;
 			}
 
-			// Enforce the sleep/no-op guard inside execute too so saved scripts and
-			// callers that bypass the tool_call hook cannot slip past it.
-			const sleepBlockedReason = checkBashSleepGuard(guardSource);
-			if (sleepBlockedReason !== undefined) {
+			const prepared = prepareJobInvocation({
+				commandToRun,
+				guardSource,
+				callIdentity,
+				description: params.description,
+				background: params.background === true,
+				timeoutSeconds: params.timeout,
+				tool: "bash",
+				config,
+				jobManager,
+			});
+			if (!prepared.ok) {
 				return {
-					content: [{ type: "text", text: sleepBlockedReason }],
+					content: [{ type: "text", text: prepared.text }],
 					isError: true,
 					details: undefined,
 				};
 			}
-
-			const launch = classifyBashLaunch(commandToRun);
-			const effectiveKind: JobKind = launch.kind === "service" ? "service" : "bounded";
-			const startInBackground = params.background === true || launch.kind === "background" || launch.kind === "service";
-			const summary = summarizeCommand(launch.originalCommand, params.description);
-			const requestedTimeoutMs =
-				params.timeout !== undefined && Number.isFinite(params.timeout) && params.timeout > 0
-					? Math.min(config.maxJobTimeoutMs, Math.round(params.timeout * 1000))
-					: undefined;
-			const timeoutMs = effectiveKind === "service" ? (requestedTimeoutMs ?? 0) : (requestedTimeoutMs ?? config.jobTimeoutMs);
-			const callKey = `bash:${effectiveKind}:${callIdentity}`;
-
-			let preRegisteredJobId: string | undefined;
-			if (startInBackground) {
-				const reg = jobManager.registerJob({
-					tool: "bash",
-					kind: effectiveKind,
-					command: launch.command,
-					description: summary,
-					timeoutMs,
-					detachable: effectiveKind === "service",
-					callKey,
-				});
-				if (!reg.ok) {
-					const text =
-						reg.reason === "duplicate" && reg.existingJobId
-							? formatDuplicateJobText(reg.existingJobId, summary)
-							: reg.message;
-					return {
-						content: [{ type: "text", text }],
-						isError: true,
-						details: undefined,
-					};
-				}
-				preRegisteredJobId = reg.record.id;
-			}
+			const { launch, effectiveKind, startInBackground, summary, timeoutMs, preRegisteredJobId } = prepared.job;
 
 			let runResult;
 			try {
@@ -522,64 +453,35 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 			}
 
 			const { handle, autoPromoted } = runResult;
-			if (shuttingDown) {
-				await handle.cancel("cancelled").catch(() => {});
-				if (preRegisteredJobId !== undefined) {
-					jobManager.completeJob({
-						id: preRegisteredJobId,
-						outcome: "cancelled",
-						summary,
-					});
-				}
+			const attached = await attachBackgroundJob({
+				tool: "bash",
+				jobManager,
+				job: prepared.job,
+				handle,
+				autoPromoted,
+				shuttingDown,
+				autoBgMs: config.autoBgMs,
+				onCompleted: () => refreshStatus(),
+				onError: (err) => markStaleIfError(err),
+			});
+			if (attached.cancelled) {
 				return {
 					content: [{ type: "text", text: "Command cancelled during session shutdown." }],
 					isError: true,
 					details: undefined,
 				};
 			}
-			let jobId: string;
-			if (preRegisteredJobId !== undefined) {
-				jobId = preRegisteredJobId;
-				jobManager.updateJob(jobId, {
-					pid: handle.pid,
-					logPath: handle.logPath,
-					stderrPath: handle.stderrPath,
-					timeoutMs: handle.timeoutMs,
-					detachable: effectiveKind === "service",
-					handle: buildControlHandle(handle),
-				});
-			} else {
-				const reg = jobManager.registerJob({
-					tool: "bash",
-					kind: effectiveKind,
-					command: launch.command,
-					description: summary,
-					timeoutMs: handle.timeoutMs,
-					pid: handle.pid,
-					logPath: handle.logPath,
-					stderrPath: handle.stderrPath,
-					detachable: false,
-					autoPromoted,
-					callKey,
-					handle: buildControlHandle(handle),
-				});
-				if (!reg.ok) {
-					await handle.cancel("cancelled");
-					return {
-						content: [{ type: "text", text: reg.message }],
-						isError: true,
-						details: undefined,
-					};
-				}
-				jobId = reg.record.id;
+			if (attached.isError === true) {
+				return {
+					content: [{ type: "text", text: attached.text }],
+					isError: true,
+					details: undefined,
+				};
 			}
-
-			wireBackgroundCompletion(jobId, handle, summary);
 			refreshStatus();
 
-			const text = autoPromoted
-				? formatAutoPromotedText(jobId, summary, config.autoBgMs)
-				: formatStartedJobText(jobId, summary, effectiveKind);
+			const text = attached.text;
+			const jobId = attached.jobId;
 
 			const structuredContent: Record<string, string | number | boolean> = {
 				output: text,
@@ -1084,7 +986,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		if (isToolCallEventType("bash", event)) {
 			const rawCommand = event.input.command;
 			if (typeof rawCommand === "string") {
-				const reason = checkBashSleepGuard(rawCommand);
+				const reason = checkSleepGuard(rawCommand, jobManager, config);
 				if (reason !== undefined) {
 					return { block: true, reason };
 				}
