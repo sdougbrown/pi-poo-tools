@@ -19,7 +19,6 @@ import {
 	formatStartedJobText,
 	JobManager,
 	JOBS_PROMPT_GUIDELINES,
-	resolveConfig,
 	runBash,
 	SCRIPTS_PROMPT_GUIDELINES,
 	ScriptStore,
@@ -35,7 +34,7 @@ import {
 } from "@dougbots/poo-tools-core";
 import { isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { PI_ENV_PREFIX, readPooToolsSettings, resolvePiConfig } from "./settings.ts";
+import { resolvePiConfig, resolvePiFilesConfig } from "./settings.ts";
 import { createEventMessageRenderer, isStaleContextError, setForegroundHint, updateStatusBar } from "./ui.ts";
 
 const SCRIPTS_ENTRY_TYPE = "pi-poo-scripts";
@@ -119,9 +118,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 	// Construction reads settings files only: pi.getSettings() must not be
 	// called during extension loading. session_start re-resolves and prefers
 	// the API once the session is live.
-	const config: PooToolsConfig =
-		deps?.config ??
-		resolveConfig({ env: process.env, settings: readPooToolsSettings({ env: process.env }), envPrefix: PI_ENV_PREFIX });
+	const config: PooToolsConfig = deps?.config ?? resolvePiFilesConfig({ env: process.env });
 	const port = deps?.processPort ?? createNodeProcessPort();
 	const now = deps?.now ?? (() => port.now());
 	const spillDir = deps?.spillDir ?? join(tmpdir(), "pi-poo-tools", `pid-${process.pid}`);

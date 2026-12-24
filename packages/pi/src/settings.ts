@@ -74,7 +74,11 @@ function readPooToolsBlockFromFile(filePath: string): PooToolsSettings {
  * Read and merge the `"pooTools"` block from user `<agentDir>/settings.json` and
  * optional project `<cwd>/.pi/settings.json`. Missing or malformed files and invalid
  * field values are ignored without throwing; invalid project fields preserve valid
- * user values.
+ * user values. Precedence: project settings override user settings — including
+ * security-relevant knobs (`sleepThresholdS`, job timeouts, `maxRunning`,
+ * `maxFeeds`). Within the existing trust model this is safe: a cloned repo can
+ * already run arbitrary bash, so letting its settings.json adjust knobs for the
+ * session grants no new power, but readers should know a repo can tune these.
  */
 export function readPooToolsSettings(options: ReadSettingsOptions = {}): PooToolsSettings {
 	const env = options.env ?? process.env;
@@ -104,6 +108,16 @@ export function readPiPooToolsSettings(pi: { getSettings?: () => unknown }): {
 }
 
 /**
+ * Files-only config resolution: env (`PI_POO_*`) over the merged settings
+ * files, with the same sources and precedence as `resolvePiConfig`'s files
+ * arm. Exists so construction-time callers get the composition in one place
+ * without calling `pi.getSettings()` (which must wait for a live session).
+ */
+export function resolvePiFilesConfig(options: ResolvePiConfigOptions = {}): PooToolsConfig {
+	return resolveConfig({ env: options.env ?? process.env, settings: readPooToolsSettings(options), envPrefix: PI_ENV_PREFIX });
+}
+
+/**
  * Pi's full config resolution with precedence:
  * `env` (`PI_POO_*`) > project `<cwd>/.pi/settings.json` > user
  * `<agentDir>/settings.json` > defaults, preferring `pi.getSettings()`'s
@@ -113,10 +127,9 @@ export function resolvePiConfig(
 	pi: { getSettings?: () => unknown },
 	options: ResolvePiConfigOptions = {},
 ): PooToolsConfig {
-	const env = options.env ?? process.env;
 	const viaApi = readPiPooToolsSettings(pi);
 	if (viaApi.found) {
-		return resolveConfig({ env, settings: viaApi.settings, envPrefix: PI_ENV_PREFIX });
+		return resolveConfig({ env: options.env ?? process.env, settings: viaApi.settings, envPrefix: PI_ENV_PREFIX });
 	}
-	return resolveConfig({ env, settings: readPooToolsSettings(options), envPrefix: PI_ENV_PREFIX });
+	return resolvePiFilesConfig(options);
 }
