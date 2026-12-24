@@ -57,9 +57,15 @@ const SCRIPTS_STORAGE_PREFIX = "poo-tools/scripts"
 const OPENCODE_ENV_PREFIX = "POO_TOOLS_"
 
 /** This plugin's own pushed events re-enter the inbox stream as user items;
- * formatted batches always open with a job or feed element. */
+ * formatted batches open with a job or feed element, and duration warnings
+ * open with the coaching prefix. Each skipped echo must not re-enter the
+ * lifecycle loop — a user turn resets the unattended-wake counter, so a
+ * leaked echo would defeat maxUnattendedWakes. */
 function isOwnDelivery(text: unknown): boolean {
-	return typeof text === "string" && (text.startsWith("<job ") || text.startsWith("<feed "))
+	return (
+		typeof text === "string" &&
+		(text.startsWith("<job ") || text.startsWith("<feed ") || text.startsWith("[duration warning: "))
+	)
 }
 
 function sleepGuardReason(rt: SessionRuntime, rawCommand: string): string | undefined {
@@ -204,9 +210,28 @@ export function createPooPlugin(ctx: any, deps?: PooPluginDeps): PooPlugin {
 		}
 	}
 
+	// Memoized in-flight construction: a tool call and an event handler can
+	// both demand the same runtime concurrently. Without this, the loser's
+	// full runtime (its own JobManager ID counter and started FeedsBridge)
+	// would be overwritten in the map and never torn down — duplicate feed
+	// subscriptions, colliding job IDs, orphaned processes.
+	const runtimeCreations = new Map<string, Promise<SessionRuntime>>()
+
 	async function getRuntime(sessionID: string): Promise<SessionRuntime> {
 		const existing = sessions.get(sessionID)
 		if (existing) return existing
+		const inFlight = runtimeCreations.get(sessionID)
+		if (inFlight) return inFlight
+		const creation = buildRuntime(sessionID)
+		runtimeCreations.set(sessionID, creation)
+		try {
+			return await creation
+		} finally {
+			if (runtimeCreations.get(sessionID) === creation) runtimeCreations.delete(sessionID)
+		}
+	}
+
+	async function buildRuntime(sessionID: string): Promise<SessionRuntime> {
 		const cwd = await sessionCwd(sessionID)
 
 		// The sink needs the runtime, the runtime needs the bus: the bus's
@@ -318,6 +343,17 @@ export function createPooPlugin(ctx: any, deps?: PooPluginDeps): PooPlugin {
 	function resolveSaved(rt: SessionRuntime, saved: string): ResolvedScript | undefined {
 		return rt.scriptStore.resolve(saved)
 	}
+
+	// The JobManager kills through this handle: without it, actionCancel and
+	// shutdown(keepRunning:false) only mark the job cancelled while the
+	// process runs on, and actionDetach is always rejected (pi does the same
+	// wiring in its buildControlHandle).
+	const buildControlHandle = (handle: RunningBashHandle) => ({
+		cancel: (reason?: "cancelled" | "timed_out") => handle.cancel(reason),
+		detach: () => handle.detach(),
+		pid: handle.pid,
+		timeoutMs: handle.timeoutMs,
+	})
 
 	function wireBackgroundCompletion(rt: SessionRuntime, jobId: string, handle: RunningBashHandle, summary: string) {
 		void handle.completion
@@ -478,6 +514,7 @@ export function createPooPlugin(ctx: any, deps?: PooPluginDeps): PooPlugin {
 				stderrPath: handle.stderrPath,
 				timeoutMs: handle.timeoutMs,
 				detachable: effectiveKind === "service",
+				handle: buildControlHandle(handle),
 			})
 		} else {
 			const reg = rt.jobManager.registerJob({
@@ -492,6 +529,7 @@ export function createPooPlugin(ctx: any, deps?: PooPluginDeps): PooPlugin {
 				detachable: false,
 				autoPromoted,
 				callKey,
+				handle: buildControlHandle(handle),
 			})
 			if (!reg.ok) {
 				await handle.cancel("cancelled")

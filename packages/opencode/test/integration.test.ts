@@ -56,7 +56,7 @@ async function callTool(mock: MockCtx, name: string, input: Record<string, unkno
 	return mock.tools.get(name)!.execute(input, toolContext(sessionID))
 }
 
-function makeMockCtx(opts: { parentID?: string | null } = {}): MockCtx {
+function makeMockCtx(opts: { parentID?: string | null | Record<string, string | null> } = {}): MockCtx {
 	const dir = mkdtempSync(join(tmpdir(), "poo-tools-opencode-"))
 	const stream = new MockEventStream()
 	const prompts: SentPrompt[] = []
@@ -64,6 +64,8 @@ function makeMockCtx(opts: { parentID?: string | null } = {}): MockCtx {
 	const tools = new Map()
 	const hooks = new Map()
 	const sessionInfo = { parentID: opts.parentID ?? null, location: { directory: dir } }
+	const resolveParent = (sessionID: string) =>
+		typeof opts.parentID === "object" && opts.parentID !== null ? (opts.parentID[sessionID] ?? null) : (opts.parentID ?? null)
 	const ctx: MockCtx = {
 		dir,
 		tools,
@@ -95,7 +97,11 @@ function makeMockCtx(opts: { parentID?: string | null } = {}): MockCtx {
 			subscribe: ({ signal }: { signal: AbortSignal }) => stream.stream(signal),
 		},
 		session: {
-			get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID, ...sessionInfo }),
+			get: async ({ sessionID }: { sessionID: string }) => ({
+				id: sessionID,
+				parentID: resolveParent(sessionID),
+				location: { directory: dir },
+			}),
 			prompt: async (input: { sessionID: string; text: string; delivery: string }) => {
 				prompts.push({ sessionID: input.sessionID, text: input.text, delivery: input.delivery })
 				return { id: `msg_${prompts.length}` }
@@ -243,6 +249,42 @@ describe("poo-tools-opencode plugin", () => {
 		await poo.stop()
 	})
 
+	it("cancelling a running job kills the process instead of only marking the record", async () => {
+		const mock = makeMockCtx()
+		cleanups.push(() => rmSync(mock.dir, { recursive: true, force: true }))
+		const poo = createPooPlugin((mock as any).pluginCtx, { env: {}, feedEntries: [] })
+
+		const started = await callTool(mock, "job", { command: "sleep 30", background: true, description: "napper" }, "ses_c")
+		assert.equal(started.isError, undefined)
+		const rt = await poo.getRuntime("ses_c")
+		const job = rt.jobManager.listJobs().find((record) => record.status === "running")
+		assert.ok(job, "no running job after start")
+		const pid = job.pid
+		assert.ok(pid !== undefined && pid > 0, "running job has no pid")
+		let alive = true
+		try {
+			process.kill(pid, 0)
+		} catch {
+			alive = false
+		}
+		assert.ok(alive, "job process not alive before cancel")
+
+		const cancelled = await callTool(mock, "jobs", { action: "cancel", job: job.id }, "ses_c")
+		assert.equal(cancelled.isError, false)
+		// The process must actually die, not just be marked cancelled.
+		await until(() => {
+			try {
+				process.kill(pid, 0)
+				return false
+			} catch {
+				return true
+			}
+		})
+		const record = rt.jobManager.listJobs().find((entry) => entry.id === job.id)
+		assert.equal(record?.outcome, "cancelled")
+		await poo.stop()
+	})
+
 	it("starts a runtime from a user prompt event but not from this plugin's own deliveries", async () => {
 		const mock = makeMockCtx()
 		cleanups.push(() => rmSync(mock.dir, { recursive: true, force: true }))
@@ -255,7 +297,8 @@ describe("poo-tools-opencode plugin", () => {
 		await until(() => poo.sessions.has("ses_e"))
 		assert.ok(poo.sessions.has("ses_e"), "user prompt did not start the runtime")
 
-		// An echo of this plugin's own delivery must not create runtimes.
+		// An echo of this plugin's own delivery must not create runtimes —
+		// job/feed elements and duration warnings alike.
 		mock.stream.push({
 			type: "session.inbox.enqueued",
 			data: {
@@ -263,13 +306,31 @@ describe("poo-tools-opencode plugin", () => {
 				item: { type: "user", payload: { text: "<job id=\"j1\">echo</job>" } },
 			},
 		})
-		await new Promise((resolve) => setTimeout(resolve, 150))
+		mock.stream.push({
+			type: "session.inbox.enqueued",
+			data: {
+				sessionID: "ses_g",
+				item: {
+					type: "user",
+					payload: { text: "[duration warning: job j1 has used 1s / 10s (10% of its timeout budget). Inspect progress, wrap up, or cancel if stuck]" },
+				},
+			},
+		})
+		// The stream is ordered: once a sentinel user event has been
+		// processed, the skipped echo before it was already handled, so the
+		// negative assertion cannot pass vacuously on a slow loop resumption.
+		mock.stream.push({
+			type: "session.inbox.enqueued",
+			data: { sessionID: "ses_sentinel", item: { type: "user", payload: { text: "sentinel" } } },
+		})
+		await until(() => poo.sessions.has("ses_sentinel"))
 		assert.equal(poo.sessions.has("ses_f"), false, "own delivery echo created a runtime")
+		assert.equal(poo.sessions.has("ses_g"), false, "duration-warning echo created a runtime")
 		await poo.stop()
 	})
 
 	it("ignores child sessions and out-of-project sessions", async () => {
-		const mock = makeMockCtx({ parentID: "ses_parent" })
+		const mock = makeMockCtx({ parentID: { ses_child: "ses_parent" } })
 		cleanups.push(() => rmSync(mock.dir, { recursive: true, force: true }))
 		const poo = createPooPlugin((mock as any).pluginCtx, { env: {}, feedEntries: [] })
 
@@ -277,7 +338,13 @@ describe("poo-tools-opencode plugin", () => {
 			type: "session.inbox.enqueued",
 			data: { sessionID: "ses_child", item: { type: "user", payload: { text: "from a subagent" } } },
 		})
-		await new Promise((resolve) => setTimeout(resolve, 150))
+		// Sentinel: a valid in-project session proves the stream reached past
+		// the skipped child event before the negative assertion runs.
+		mock.stream.push({
+			type: "session.inbox.enqueued",
+			data: { sessionID: "ses_ok", item: { type: "user", payload: { text: "sentinel" } } },
+		})
+		await until(() => poo.sessions.has("ses_ok"))
 		assert.equal(poo.sessions.has("ses_child"), false, "child session started a runtime")
 		await poo.stop()
 	})
