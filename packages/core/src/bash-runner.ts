@@ -103,7 +103,9 @@ function resolveShell(preferred?: string): string {
 
 function getDefaultSpillDir(): string {
 	if (defaultFallbackSpillDir === undefined) {
-		defaultFallbackSpillDir = join(tmpdir(), "pi-poo-tools", `default-${process.pid}-${randomBytes(6).toString("hex")}`);
+		// Harness-neutral fallback: only the pi adapter brands its own spill
+		// dir (packages/pi/src/index.ts); core never names a harness here.
+		defaultFallbackSpillDir = join(tmpdir(), "poo-tools", `default-${process.pid}-${randomBytes(6).toString("hex")}`);
 	}
 	return defaultFallbackSpillDir;
 }
