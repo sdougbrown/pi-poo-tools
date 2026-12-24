@@ -1,4 +1,5 @@
 import { formatFeedInspectText, formatFeedSummaryLine } from "./feeds-bridge.ts";
+import { summarizeText } from "./coaching.ts";
 import { formatDuration, readBoundedTail } from "./output.ts";
 import {
 	TAIL_MAX_BYTES,
@@ -119,10 +120,7 @@ function cloneJobRecord(record: JobRecord): JobRecord {
 }
 
 function summarizeJob(record: JobRecord): string {
-	const raw = record.description?.trim() || record.summary?.trim() || record.command.trim();
-	const singleLine = raw.replace(/\s+/g, " ");
-	if (singleLine.length <= 80) return singleLine;
-	return `${singleLine.slice(0, 77)}...`;
+	return summarizeText(record.description?.trim() || record.summary?.trim() || record.command.trim());
 }
 
 function formatWaitAdvice(runningIds: string[]): string {

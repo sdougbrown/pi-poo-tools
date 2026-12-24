@@ -345,6 +345,15 @@ describe("poo-tools-opencode plugin", () => {
 		assert.match(String(second.content), /duplicate call refused/)
 		assert.match(String(second.content), /j\d+/)
 
+		// The no-poll coaching guard also covers the built-in bash tool path:
+		// a sleep is blocked while the waiter runs, a plain command is not.
+		const hook = mock.hooks.get("execute.before")!
+		const bashBlocked = hook({ tool: "bash", sessionID: "ses_fg", input: { command: "sleep 45" } })
+		assert.equal((bashBlocked as { block?: boolean } | undefined)?.block, true)
+		// A literal `echo` is also a blocked no-op; a real command is not.
+		const bashAllowed = hook({ tool: "bash", sessionID: "ses_fg", input: { command: "ls -la" } })
+		assert.equal((bashAllowed as { block?: boolean } | undefined)?.block ?? false, false)
+
 		// Cleanup: cancel the still-running jobs so the suite exits promptly.
 		const list = await callTool(mock, "jobs", { action: "list" }, "ses_fg")
 		const jobs = await poo.getRuntime("ses_fg")

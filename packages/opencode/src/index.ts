@@ -32,6 +32,7 @@ import {
 	formatFeedInspectText,
 	formatFeedSummaryLine,
 	JobManager,
+	checkSleepGuard,
 	prepareJobInvocation,
 	resolveConfig,
 	runBash,
@@ -445,6 +446,15 @@ export function createPooPlugin(ctx: any, deps?: PooPluginDeps): PooPlugin {
 			autoPromoted,
 			shuttingDown: rt.shuttingDown || disposed,
 			autoBgMs: rt.config.autoBgMs,
+			onError: (err: unknown, failedJobId: string) => {
+				// A rejected completion promise must not leave the record
+				// "running" forever with no trace.
+				log("error", "background job completion failed; marking the record failed", {
+					jobId: failedJobId,
+					error: String(err),
+				})
+				rt.jobManager.completeJob({ id: failedJobId, outcome: "failed", stderr: String(err) })
+			},
 		})
 		if (attached.cancelled) {
 			return { content: "Command cancelled during session teardown.", isError: true }
@@ -639,10 +649,22 @@ export function createPooPlugin(ctx: any, deps?: PooPluginDeps): PooPlugin {
 
 		// Repeat-poll guard: every non-jobs tool call resets that session's
 		// unchanged-poll refusal. This hook sees built-in tools, other
-		// plugins' tools, and Code Mode calls alike.
+		// plugins' tools, and Code Mode calls alike. The no-poll coaching
+		// guard also applies to the built-in bash tool's inputs, matching
+		// pi's tool_call hook.
 		await ctx.tool.hook("execute.before", (event: any) => {
 			const rt = sessions.get(event.sessionID)
 			if (rt && event.tool !== "jobs") rt.jobManager.noteOtherToolCall()
+			if (event.tool === "bash" && rt) {
+				const rawCommand = event.input?.command
+				if (typeof rawCommand === "string") {
+					const reason = checkSleepGuard(rawCommand, rt.jobManager, rt.config)
+					if (reason !== undefined) {
+						return { block: true, reason }
+					}
+				}
+			}
+			return undefined
 		})
 	}
 

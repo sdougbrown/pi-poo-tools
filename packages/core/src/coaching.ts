@@ -33,11 +33,17 @@ function formatIds(ids: readonly string[]): string {
 	return ids.join(", ");
 }
 
-/** One-line command summary shown in job listings and start confirmations. */
-export function summarizeCommand(command: string, description?: string): string {
-	const raw = description?.trim() || command.trim();
+/** Collapse whitespace and cap at 80 characters (77 + "...") — the single
+ * summary rule behind job start confirmations and job-listing lines, so the
+ * two texts can never truncate differently. */
+export function summarizeText(raw: string): string {
 	const oneLine = raw.replace(/\s+/g, " ");
 	return oneLine.length > 80 ? `${oneLine.slice(0, 77)}...` : oneLine;
+}
+
+/** One-line command summary shown in job listings and start confirmations. */
+export function summarizeCommand(command: string, description?: string): string {
+	return summarizeText(description?.trim() || command.trim());
 }
 
 export function formatStartedJobText(id: string, summary: string, kind: JobKind): string {

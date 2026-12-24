@@ -123,7 +123,7 @@ export function wireBackgroundCompletion(options: {
 	handle: RunningBashHandle;
 	summary?: string;
 	onCompleted?: () => void;
-	onError?: (err: unknown) => void;
+	onError?: (err: unknown, jobId: string) => void;
 }): void {
 	void options.handle.completion
 		.then((done) => {
@@ -142,7 +142,7 @@ export function wireBackgroundCompletion(options: {
 			options.onCompleted?.();
 		})
 		.catch((err) => {
-			if (options.onError) options.onError(err);
+			options.onError?.(err, options.jobId);
 		});
 }
 
@@ -162,7 +162,7 @@ export async function attachBackgroundJob(options: {
 	shuttingDown: boolean;
 	autoBgMs: number;
 	onCompleted?: () => void;
-	onError?: (err: unknown) => void;
+	onError?: (err: unknown, jobId: string) => void;
 }): Promise<AttachBackgroundResult> {
 	if (options.shuttingDown) {
 		await options.handle.cancel("cancelled").catch(() => {});

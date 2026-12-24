@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import { checkSleepGuard, prepareJobInvocation } from "../src/job-flow.ts";
+import { summarizeCommand, summarizeText } from "../src/coaching.ts";
 import { validateFeedsParams } from "../src/feeds-bridge.ts";
+import { ScriptStore, runScriptsAction } from "../src/scripts-store.ts";
 import { FeedsBridge } from "../src/feeds-bridge.ts";
 import { JobManager } from "../src/job-manager.ts";
 import { loadConfig } from "../src/types.ts";
@@ -62,6 +64,75 @@ describe("checkSleepGuard", () => {
 		assert.equal(jobManager.runningBlockingCount(), 1);
 		const reason = checkSleepGuard("sleep 45", jobManager, config);
 		assert.match(reason!, /sleep/);
+	});
+});
+
+describe("summarizeCommand / summarizeText", () => {
+	it("a short description wins over the command", () => {
+		assert.equal(summarizeCommand("npx --yes create-react-app my-app", "scaffold the app"), "scaffold the app");
+	});
+
+	it("multi-line whitespace collapses to single spaces", () => {
+		assert.equal(summarizeText("build\n  the\tapp   here"), "build the app here");
+	});
+
+	it("a string over 80 chars truncates to 80 chars ending in \"...\"", () => {
+		const long = "a".repeat(100);
+		const summary = summarizeText(long);
+		assert.equal(summary.length, 80);
+		assert.ok(summary.endsWith("..."));
+		assert.equal(summary.slice(0, 77), "a".repeat(77));
+	});
+
+	it("the 80-char boundary itself is not truncated", () => {
+		const exactly = "b".repeat(80);
+		assert.equal(summarizeText(exactly), exactly);
+		assert.equal(summarizeCommand("c".repeat(81)).length, 80);
+	});
+});
+
+describe("runScriptsAction (shared by both adapters)", () => {
+	it("inspect returns the full sha256 header plus source", async () => {
+		const store = new ScriptStore({ now: () => 1_000 });
+		store.save({ name: "greet", source: "echo hi" });
+		const result = await runScriptsAction(store, { action: "inspect", name: "greet" });
+		assert.equal(result.isError, undefined);
+		const rec = store.inspect("greet")!;
+		assert.equal(result.text, `${rec.name} · r${rec.revision} · sha256:${rec.sha256}\n\necho hi`);
+	});
+
+	it("inspect without a name and with an unknown name are errors", async () => {
+		const store = new ScriptStore({ now: () => 1_000 });
+		const noName = await runScriptsAction(store, { action: "inspect" });
+		assert.equal(noName.isError, true);
+		assert.match(noName.text, /`name` is required/);
+		const unknown = await runScriptsAction(store, { action: "inspect", name: "nope" });
+		assert.equal(unknown.isError, true);
+		assert.match(unknown.text, /Unknown script "nope"/);
+	});
+
+	it("remove succeeds, triggers persist, and a second remove is an error", async () => {
+		const store = new ScriptStore({ now: () => 1_000 });
+		store.save({ name: "doomed", source: "echo bye" });
+		let persisted = 0;
+		const removed = await runScriptsAction(store, { action: "remove", name: "doomed" }, {
+			persist: () => {
+				persisted += 1;
+			},
+		});
+		assert.equal(removed.isError, undefined);
+		assert.match(removed.text, /Removed script doomed/);
+		assert.equal(persisted, 1, "remove must trigger the persist callback");
+		assert.equal(store.list().length, 0);
+
+		const again = await runScriptsAction(store, { action: "remove", name: "doomed" }, { persist: () => {} });
+		assert.equal(again.isError, true);
+	});
+
+	it("an unknown action is an error", async () => {
+		const result = await runScriptsAction(new ScriptStore({ now: () => 1_000 }), { action: "repl" });
+		assert.equal(result.isError, true);
+		assert.match(result.text, /unknown action "repl"/);
 	});
 });
 
