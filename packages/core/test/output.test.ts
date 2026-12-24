@@ -48,7 +48,7 @@ describe("loadConfig", () => {
 			PI_POO_MAX_UNATTENDED_WAKES: "3",
 			PI_POO_ON_IDLE: "hold",
 			PI_POO_HINT: "0",
-		});
+		}, undefined, { envPrefix: "PI_POO_" });
 		assert.equal(cfg.autoBgMs, 0);
 		assert.equal(cfg.jobTimeoutMs, 60_000);
 		assert.equal(cfg.maxJobTimeoutMs, DEFAULT_MAX_JOB_TIMEOUT_MS);
@@ -60,7 +60,7 @@ describe("loadConfig", () => {
 		assert.equal(cfg.showHints, false);
 
 		for (const bad of ["0", "-1", "1.5", "abc", ""]) {
-			assert.equal(loadConfig({ PI_POO_MAX_FEEDS: bad }).maxFeeds, MAX_FEED_INSTANCES);
+			assert.equal(loadConfig({ PI_POO_MAX_FEEDS: bad }, undefined, { envPrefix: "PI_POO_" }).maxFeeds, MAX_FEED_INSTANCES);
 		}
 	});
 });

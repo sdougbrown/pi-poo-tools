@@ -9,6 +9,10 @@ import os from "node:os";
 import { join } from "node:path";
 import { parsePooToolsSettings, resolveConfig, type PooToolsConfig, type PooToolsSettings } from "@dougbots/poo-tools-core";
 
+/** The env namespace pi's config layer reads (PI_POO_*). Core's default
+ * namespace is the harness-neutral POO_TOOLS_; pi states its own explicitly. */
+export const PI_ENV_PREFIX = "PI_POO_";
+
 export interface ReadSettingsOptions {
 	env?: Readonly<Record<string, string | undefined>>;
 	cwd?: string;
@@ -112,7 +116,7 @@ export function resolvePiConfig(
 	const env = options.env ?? process.env;
 	const viaApi = readPiPooToolsSettings(pi);
 	if (viaApi.found) {
-		return resolveConfig({ env, settings: viaApi.settings });
+		return resolveConfig({ env, settings: viaApi.settings, envPrefix: PI_ENV_PREFIX });
 	}
-	return resolveConfig({ env, settings: readPooToolsSettings(options) });
+	return resolveConfig({ env, settings: readPooToolsSettings(options), envPrefix: PI_ENV_PREFIX });
 }

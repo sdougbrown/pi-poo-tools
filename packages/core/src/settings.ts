@@ -5,7 +5,8 @@ export interface ResolveConfigOptions {
 	/** Adapter-supplied settings block, already merged from the harness's own
 	 * sources (files, APIs). Core never reads settings from disk. */
 	settings?: unknown;
-	/** Env namespace for overrides: `PI_POO_` (default) or `POO_TOOLS_`. */
+	/** Env namespace for overrides; the harness-neutral default is
+	 * `POO_TOOLS_` — adapters state their own (pi: `PI_POO_`). */
 	envPrefix?: string;
 }
 

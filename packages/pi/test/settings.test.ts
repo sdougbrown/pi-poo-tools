@@ -4,7 +4,7 @@ import os from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it, mock } from "node:test";
-import { readPiPooToolsSettings, readPooToolsSettings, resolveAgentDir, resolvePiConfig } from "../src/settings.ts";
+import { PI_ENV_PREFIX, readPiPooToolsSettings, readPooToolsSettings, resolveAgentDir, resolvePiConfig } from "../src/settings.ts";
 import {
 	DEFAULT_AUTO_BG_MS,
 	DEFAULT_JOB_TIMEOUT_MS,
@@ -241,11 +241,11 @@ describe("pooTools settings resolution", () => {
 		});
 
 		// loadConfig enforces int >= 1 for maxRunning and maxFeeds on env too.
-		assert.equal(loadConfig({ PI_POO_MAX_RUNNING: "0" }).maxRunning, DEFAULT_MAX_RUNNING);
-		assert.equal(loadConfig({ PI_POO_MAX_FEEDS: "0" }).maxFeeds, MAX_FEED_INSTANCES);
+		assert.equal(loadConfig({ PI_POO_MAX_RUNNING: "0" }, undefined, { envPrefix: PI_ENV_PREFIX }).maxRunning, DEFAULT_MAX_RUNNING);
+		assert.equal(loadConfig({ PI_POO_MAX_FEEDS: "0" }, undefined, { envPrefix: PI_ENV_PREFIX }).maxFeeds, MAX_FEED_INSTANCES);
 		// loadConfig with explicit settings object is pure and respects PI_POO_HINT fallthrough.
-		assert.equal(loadConfig({}, { showHints: false }).showHints, false);
-		assert.equal(loadConfig({ PI_POO_HINT: "1" }, { showHints: false }).showHints, true);
+		assert.equal(loadConfig({}, { showHints: false }, { envPrefix: PI_ENV_PREFIX }).showHints, false);
+		assert.equal(loadConfig({ PI_POO_HINT: "1" }, { showHints: false }, { envPrefix: PI_ENV_PREFIX }).showHints, true);
 	});
 
 	it("readPiPooToolsSettings handles missing, throwing, and valid pi.getSettings()", () => {

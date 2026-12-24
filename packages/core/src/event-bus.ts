@@ -12,7 +12,14 @@ import {
 	type QueueItem,
 } from "./types.ts";
 
-export const EVENT_CUSTOM_TYPE = "pi-poo-tools";
+export interface EventBusOptions {
+	/** The persisted/delivered message type the sink sees in delivery
+	 * options. Each adapter names its own (pi: "pi-poo-tools"); the neutral
+	 * default exists so a bare core EventBus still renders coherently. */
+	customType?: string;
+}
+
+export const DEFAULT_EVENT_CUSTOM_TYPE = "poo-tools";
 export const DEFAULT_FEED_BACKLOG = 16;
 export const TIMER_FEED_BACKLOG = 1;
 
@@ -413,15 +420,17 @@ function buildDetails(
 export class EventBus {
 	private readonly config: PooToolsConfig;
 	private readonly sink: EventDeliverySink;
+	private readonly customType: string;
 	private readonly feedCaps = new Map<string, number>();
 	private queue: QueueItem[] = [];
 	private nextSeq = 0;
 	private unattendedWakeCount = 0;
 	private droppedCount = 0;
 
-	constructor(config: PooToolsConfig, sink: EventDeliverySink) {
+	constructor(config: PooToolsConfig, sink: EventDeliverySink, options: EventBusOptions = {}) {
 		this.config = config;
 		this.sink = sink;
+		this.customType = options.customType ?? DEFAULT_EVENT_CUSTOM_TYPE;
 	}
 
 	setFeedMaxPending(feedName: string, maxPending: number): void {
@@ -580,7 +589,7 @@ export class EventBus {
 			dropped,
 		);
 		const delivered = this.safeSend(formatBatch(deliverable), {
-			customType: EVENT_CUSTOM_TYPE,
+			customType: this.customType,
 			display: true,
 			details,
 			deliverAs: delivery,
@@ -623,7 +632,7 @@ export class EventBus {
 
 		const details = buildDetails(batch, triggerFor(batch), "steer", true, nextWakeCount, dropped);
 		const delivered = this.safeSend(formatBatch(batch), {
-			customType: EVENT_CUSTOM_TYPE,
+			customType: this.customType,
 			display: true,
 			details,
 			deliverAs: "steer",

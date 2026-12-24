@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { EVENT_CUSTOM_TYPE, type EventDeliveryDetails, parseFeedContent, parseLegacyEventContent } from "@dougbots/poo-tools-core";
+import { type EventDeliveryDetails, parseFeedContent, parseLegacyEventContent } from "@dougbots/poo-tools-core";
+import { EVENT_CUSTOM_TYPE } from "../src/index.ts";
 import { createEventMessageRenderer } from "../src/ui.ts";
 
 type EventCustomMessage = Parameters<ReturnType<typeof createEventMessageRenderer>>[0];

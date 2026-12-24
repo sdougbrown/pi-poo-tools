@@ -7,7 +7,6 @@ import {
 	checkSleepOrNoop,
 	classifyBashLaunch,
 	createNodeProcessPort,
-	EVENT_CUSTOM_TYPE,
 	EventBus,
 	FeedsBridge,
 	FEEDS_PROMPT_GUIDELINES,
@@ -36,10 +35,13 @@ import {
 } from "@dougbots/poo-tools-core";
 import { isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { readPooToolsSettings, resolvePiConfig } from "./settings.ts";
+import { PI_ENV_PREFIX, readPooToolsSettings, resolvePiConfig } from "./settings.ts";
 import { createEventMessageRenderer, isStaleContextError, setForegroundHint, updateStatusBar } from "./ui.ts";
 
 const SCRIPTS_ENTRY_TYPE = "pi-poo-scripts";
+/** The custom message type pi persists and renders delivered events under.
+ * Kept stable for themes and restored sessions from earlier versions. */
+export const EVENT_CUSTOM_TYPE = "pi-poo-tools";
 const BASH_OUTPUT_SCHEMA = Type.Object({
 	output: Type.String(),
 	truncated: Type.Boolean(),
@@ -118,7 +120,8 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 	// called during extension loading. session_start re-resolves and prefers
 	// the API once the session is live.
 	const config: PooToolsConfig =
-		deps?.config ?? resolveConfig({ env: process.env, settings: readPooToolsSettings({ env: process.env }) });
+		deps?.config ??
+		resolveConfig({ env: process.env, settings: readPooToolsSettings({ env: process.env }), envPrefix: PI_ENV_PREFIX });
 	const port = deps?.processPort ?? createNodeProcessPort();
 	const now = deps?.now ?? (() => port.now());
 	const spillDir = deps?.spillDir ?? join(tmpdir(), "pi-poo-tools", `pid-${process.pid}`);
@@ -228,7 +231,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 				return false;
 			}
 		},
-	});
+	}, { customType: EVENT_CUSTOM_TYPE });
 	eventBus.setFeedMaxPending("timer", TIMER_FEED_BACKLOG);
 
 	const jobManager = new JobManager({

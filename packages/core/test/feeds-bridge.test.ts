@@ -649,7 +649,7 @@ describe("FeedsBridge & config — review regression tests", () => {
 			PI_POO_AUTO_BG_MS: over,
 			PI_POO_JOB_TIMEOUT_MS: over,
 			PI_POO_MAX_JOB_TIMEOUT_MS: over,
-		});
+		}, undefined, { envPrefix: "PI_POO_" });
 		assert.equal(envCfg.autoBgMs, MAX_TIMEOUT_MS);
 		assert.equal(envCfg.jobTimeoutMs, MAX_TIMEOUT_MS);
 		assert.equal(envCfg.maxJobTimeoutMs, MAX_TIMEOUT_MS);
@@ -657,7 +657,7 @@ describe("FeedsBridge & config — review regression tests", () => {
 		const unsafe = loadConfig({
 			PI_POO_AUTO_BG_MS: "1e100",
 			PI_POO_JOB_TIMEOUT_MS: "9007199254740993",
-		});
+		}, undefined, { envPrefix: "PI_POO_" });
 		assert.equal(unsafe.autoBgMs, 120_000);
 		assert.equal(unsafe.jobTimeoutMs, 1_800_000);
 

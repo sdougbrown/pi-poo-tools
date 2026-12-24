@@ -320,7 +320,7 @@ describe("pi-poo-tools integration", () => {
 		const harness = createMockHarness(dir);
 		const fake = createFakeProcessPort();
 		createPooRuntime(harness.pi, {
-			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 			processPort: fake.port,
 			spillDir: dir,
 			feedEntries: [],
@@ -336,7 +336,7 @@ describe("pi-poo-tools integration", () => {
 		const harness = createMockHarness(dir);
 		const fake = createFakeProcessPort();
 		createPooRuntime(harness.pi, {
-			config: loadConfig({ PI_POO_AUTO_BG_MS: "25" }),
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "25" }, undefined, { envPrefix: "PI_POO_" }),
 			processPort: fake.port,
 			graceMs: 20,
 			spillDir: dir,
@@ -366,7 +366,7 @@ describe("pi-poo-tools integration", () => {
 		const harness = createMockHarness(dir);
 		const fake = createFakeProcessPort();
 		const runtime = createPooRuntime(harness.pi, {
-			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 			processPort: fake.port,
 			spillDir: dir,
 			feedEntries: [],
@@ -395,7 +395,7 @@ describe("pi-poo-tools integration", () => {
 		const harness = createMockHarness(dir);
 		const fake = createFakeProcessPort();
 		createPooRuntime(harness.pi, {
-			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 			processPort: fake.port,
 			graceMs: 20,
 			spillDir: dir,
@@ -432,7 +432,7 @@ describe("pi-poo-tools integration", () => {
 		const harness = createMockHarness(dir);
 		const fake = createFakeProcessPort();
 		createPooRuntime(harness.pi, {
-			config: loadConfig({ PI_POO_AUTO_BG_MS: "0", PI_POO_SLEEP_THRESHOLD_S: "15" }),
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0", PI_POO_SLEEP_THRESHOLD_S: "15" }, undefined, { envPrefix: "PI_POO_" }),
 			processPort: fake.port,
 			spillDir: dir,
 			feedEntries: [],
@@ -484,7 +484,7 @@ describe("pi-poo-tools integration", () => {
 		const harness = createMockHarness(dir);
 		const fake = createFakeProcessPort();
 		createPooRuntime(harness.pi, {
-			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 			processPort: fake.port,
 			spillDir: dir,
 			feedEntries: [],
@@ -513,7 +513,7 @@ describe("pi-poo-tools integration", () => {
 		const harness = createMockHarness(dir);
 		const fake = createFakeProcessPort();
 		const runtime = createPooRuntime(harness.pi, {
-			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 			processPort: fake.port,
 			spillDir: dir,
 			feedEntries: [],
@@ -543,7 +543,7 @@ describe("pi-poo-tools integration", () => {
 		const harness = createMockHarness(dir);
 		const fake = createFakeProcessPort();
 		createPooRuntime(harness.pi, {
-			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 			processPort: fake.port,
 			spillDir: dir,
 			feedEntries: [],
@@ -565,7 +565,7 @@ describe("pi-poo-tools integration", () => {
 		harness2.entries.push(...harness.entries);
 		const fake2 = createFakeProcessPort();
 		createPooRuntime(harness2.pi, {
-			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 			processPort: fake2.port,
 			spillDir: dir,
 			feedEntries: [],
@@ -614,7 +614,7 @@ describe("pi-poo-tools integration", () => {
 		const harness = createMockHarness(dir);
 		const fake = createFakeProcessPort();
 		const runtime = createPooRuntime(harness.pi, {
-			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 			processPort: fake.port,
 			spillDir: dir,
 			feedEntries: [holdEntry],
@@ -669,7 +669,7 @@ describe("pi-poo-tools integration", () => {
 		const harness = createMockHarness(dir);
 		const fake = createFakeProcessPort();
 		createPooRuntime(harness.pi, {
-			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 			processPort: fake.port,
 			spillDir: dir,
 			feedEntries: [],
@@ -689,7 +689,7 @@ describe("pi-poo-tools integration", () => {
 		const harness = createMockHarness(dir);
 		const fake = createFakeProcessPort();
 		createPooRuntime(harness.pi, {
-			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 			processPort: fake.port,
 			spillDir: dir,
 			feedEntries: [],
@@ -718,7 +718,7 @@ describe("pi-poo-tools integration", () => {
 		const harness = createMockHarness(dir);
 		const fake = createFakeProcessPort();
 		createPooRuntime(harness.pi, {
-			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 			processPort: fake.port,
 			spillDir: dir,
 			feedEntries: [],
@@ -768,7 +768,7 @@ describe("pi-poo-tools integration", () => {
 			source: "test",
 		};
 		const runtime = createPooRuntime(harness.pi, {
-			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 			processPort: fake.port,
 			spillDir: dir,
 			feedEntries: [ghCiEntry, prismEntry],
@@ -816,7 +816,7 @@ describe("pi-poo-tools integration", () => {
 		const harness = createMockHarness(dir);
 		const fake = createFakeProcessPort();
 		createPooRuntime(harness.pi, {
-			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 			processPort: fake.port,
 			spillDir: dir,
 			feedEntries: [],
@@ -889,7 +889,7 @@ describe("pi-poo-tools integration", () => {
 		const harness = createMockHarness(dir);
 		const fake = createFakeProcessPort();
 		createPooRuntime(harness.pi, {
-			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 			processPort: fake.port,
 			spillDir: dir,
 			feedEntries: [],
@@ -963,7 +963,7 @@ describe("pi-poo-tools stale ctx shutdown safety", () => {
 				const harness = createMockHarness(dir);
 				const fake = createFakeProcessPort();
 				createPooRuntime(harness.pi, {
-					config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+					config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 					processPort: fake.port,
 					spillDir: dir,
 					feedEntries: [],
@@ -998,7 +998,7 @@ describe("pi-poo-tools stale ctx shutdown safety", () => {
 			const harness = createMockHarness(dir);
 			const fake = createFakeProcessPort();
 			const runtime = createPooRuntime(harness.pi, {
-				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 				processPort: fake.port,
 				spillDir: dir,
 				feedEntries: [],
@@ -1034,7 +1034,7 @@ describe("pi-poo-tools stale ctx shutdown safety", () => {
 				const harness = createMockHarness(dir);
 				const fake = createFakeProcessPort();
 				const runtime = createPooRuntime(harness.pi, {
-					config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+					config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 					processPort: fake.port,
 					spillDir: dir,
 					feedEntries: [],
@@ -1072,7 +1072,7 @@ describe("pi-poo-tools stale ctx shutdown safety", () => {
 			const fake = createFakeProcessPort();
 			const scheduled: Array<() => void> = [];
 			createPooRuntime(harness.pi, {
-				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 				processPort: fake.port,
 				spillDir: dir,
 				feedEntries: [],
@@ -1107,7 +1107,7 @@ describe("pi-poo-tools stale ctx shutdown safety", () => {
 			const harness = createMockHarness(dir);
 			const fake = createFakeProcessPort();
 			createPooRuntime(harness.pi, {
-				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 				processPort: fake.port,
 				spillDir: dir,
 				feedEntries: [],
@@ -1136,7 +1136,7 @@ describe("pi-poo-tools stale ctx shutdown safety", () => {
 			const harness = createMockHarness(dir);
 			const fake = createFakeProcessPort();
 			const runtime = createPooRuntime(harness.pi, {
-				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 				processPort: fake.port,
 				graceMs: 20,
 				spillDir: dir,
@@ -1168,7 +1168,7 @@ describe("pi-poo-tools stale ctx shutdown safety", () => {
 			const harness = createMockHarness(dir);
 			const fake = createFakeProcessPort();
 			const runtime = createPooRuntime(harness.pi, {
-				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 				processPort: fake.port,
 				graceMs: 20,
 				spillDir: dir,
@@ -1191,7 +1191,7 @@ describe("pi-poo-tools stale ctx shutdown safety", () => {
 			const harness = createMockHarness(dir);
 			const fake = createFakeProcessPort();
 			const runtime = createPooRuntime(harness.pi, {
-				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }),
+				config: loadConfig({ PI_POO_AUTO_BG_MS: "0" }, undefined, { envPrefix: "PI_POO_" }),
 				processPort: fake.port,
 				graceMs: 20,
 				spillDir: dir,
@@ -1238,7 +1238,7 @@ describe("pi-poo-tools stale ctx shutdown safety", () => {
 		const harness = createMockHarness(dir);
 		const fake = createFakeProcessPort();
 		const runtime = createPooRuntime(harness.pi, {
-			config: loadConfig({ PI_POO_AUTO_BG_MS: "0", PI_POO_ON_IDLE: "hold" }),
+			config: loadConfig({ PI_POO_AUTO_BG_MS: "0", PI_POO_ON_IDLE: "hold" }, undefined, { envPrefix: "PI_POO_" }),
 			processPort: fake.port,
 			spillDir: dir,
 			feedEntries: [],

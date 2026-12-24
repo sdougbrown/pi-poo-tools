@@ -122,15 +122,16 @@ export function parsePooToolsSettings(raw: unknown): PooToolsSettings {
 /**
  * Resolve config from defaults, an optional `settings` object (e.g. `pooTools` from
  * Pi `settings.json`), and `env` overrides. Precedence: `env` > `settings` > defaults.
- * Pure: never reads from disk. `opts.envPrefix` swaps the harness's env
- * namespace (`PI_POO_` for the pi adapter, `POO_TOOLS_` for opencode).
+ * Pure: never reads from disk. `opts.envPrefix` selects the env namespace —
+ * the harness-neutral default is `POO_TOOLS_`; the pi adapter passes its
+ * legacy `PI_POO_` namespace explicitly.
  */
 export function loadConfig(
 	env: Readonly<Record<string, string | undefined>> = process.env,
 	settings?: unknown,
 	opts: { envPrefix?: string } = {},
 ): PooToolsConfig {
-	const prefix = opts.envPrefix ?? "PI_POO_";
+	const prefix = opts.envPrefix ?? "POO_TOOLS_";
 	const envValue = (suffix: string) => env[`${prefix}${suffix}`];
 	const base = { ...defaultConfig(), ...parsePooToolsSettings(settings) };
 	return {
