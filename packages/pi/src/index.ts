@@ -13,7 +13,9 @@ import {
 	FEEDS_PROMPT_GUIDELINES,
 	formatDurationBudgetWarning,
 	formatFeedInspectText,
-	formatFeedSummaryLine,
+	formatFeedsListText,
+	formatSubscribedText,
+	formatUnknownFeedsActionText,
 	JobManager,
 	prepareJobInvocation,
 	runScriptsAction,
@@ -583,23 +585,11 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 
 			switch (rawAction) {
 				case "list": {
-					const nowMs = now();
 					const activeFeeds = feedsBridge.listActiveAndRecent();
 					const available = feedsBridge.availableSubscribableFeeds();
-					const sections: string[] = [];
-					if (activeFeeds.length === 0) {
-						sections.push("Active/recent feeds:\n(none)");
-					} else {
-						sections.push(`Active/recent feeds:\n${activeFeeds.map((f) => formatFeedSummaryLine(f, nowMs)).join("\n")}`);
-					}
-					const availableLines = available.map((entry) => {
-						const scopePart = entry.scopeFields && entry.scopeFields.length > 0 ? ` (scope: ${entry.scopeFields.join(", ")})` : "";
-						const descPart = entry.description ? ` — ${entry.description}` : "";
-						return `${entry.name}${scopePart}${descPart}`;
-					});
-					sections.push(`Available feeds to subscribe:\n${availableLines.join("\n")}`);
+					const text = formatFeedsListText({ activeFeeds, available, nowMs: now() });
 					return {
-						content: [{ type: "text", text: sections.join("\n\n") }],
+						content: [{ type: "text", text }],
 						details: { action: "list", feeds: activeFeeds, available },
 					};
 				}
@@ -681,12 +671,16 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 						};
 					}
 
-					const extras: string[] = [];
-					if (params.once) extras.push("once: stops after first delivery");
-					if (params.until_job) extras.push(`until_job: auto-stops when ${params.until_job} ends`);
-					const suffix = extras.length > 0 ? ` (${extras.join("; ")})` : "";
 					return {
-						content: [{ type: "text", text: `Subscribed ${sub.scopeKind} feed ${sub.id}${suffix}.` }],
+						content: [
+							{
+								type: "text",
+								text: formatSubscribedText(sub, {
+									once: params.once as boolean | undefined,
+									untilJob: params.until_job as string | undefined,
+								}),
+							},
+						],
 						details: { action: "subscribe", id: sub.id, scopeKind: sub.scopeKind, existing: sub.existing === true },
 					};
 				}
@@ -695,7 +689,7 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 						content: [
 							{
 								type: "text",
-								text: `feeds: unknown action ${JSON.stringify(rawAction)}; expected one of list, inspect, subscribe, cancel.`,
+								text: formatUnknownFeedsActionText(rawAction),
 							},
 						],
 						isError: true,

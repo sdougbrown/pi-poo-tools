@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 
 import { checkSleepGuard, prepareJobInvocation } from "../src/job-flow.ts";
 import { summarizeCommand, summarizeText } from "../src/coaching.ts";
-import { validateFeedsParams } from "../src/feeds-bridge.ts";
+import { validateFeedsParams, formatFeedsListText, formatSubscribedText, formatUnknownFeedsActionText } from "../src/feeds-bridge.ts";
 import { ScriptStore, runScriptsAction } from "../src/scripts-store.ts";
 import { FeedsBridge } from "../src/feeds-bridge.ts";
 import { JobManager } from "../src/job-manager.ts";
@@ -88,6 +88,30 @@ describe("summarizeCommand / summarizeText", () => {
 		const exactly = "b".repeat(80);
 		assert.equal(summarizeText(exactly), exactly);
 		assert.equal(summarizeCommand("c".repeat(81)).length, 80);
+	});
+});
+
+describe("shared feeds texts (both adapters)", () => {
+	it("formatFeedsListText renders both sections with scope and description", () => {
+		const text = formatFeedsListText({
+			activeFeeds: [],
+			available: [
+				{ name: "slack", optional: true, description: "team queue", scopeFields: ["channel"] },
+				{ name: "timer", optional: true },
+			],
+			nowMs: 5_000,
+		});
+		assert.match(text, /Active\/recent feeds:\n\(none\)/);
+		assert.match(text, /Available feeds to subscribe:\nslack \(scope: channel\) — team queue\ntimer/);
+	});
+
+	it("formatSubscribedText appends the once/until_job extras in order", () => {
+		assert.equal(formatSubscribedText({ scopeKind: "configured", id: "feed:timer" }), "Subscribed configured feed feed:timer.");
+		assert.equal(
+			formatSubscribedText({ scopeKind: "adhoc", id: "feed:x" }, { once: true, untilJob: "j3" }),
+			"Subscribed adhoc feed feed:x (once: stops after first delivery; until_job: auto-stops when j3 ends).",
+		);
+		assert.match(formatUnknownFeedsActionText("grep"), /unknown action "grep"/);
 	});
 });
 

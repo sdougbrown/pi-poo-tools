@@ -30,7 +30,9 @@ import {
 	attachBackgroundJob,
 	formatDurationBudgetWarning,
 	formatFeedInspectText,
-	formatFeedSummaryLine,
+	formatFeedsListText,
+	formatSubscribedText,
+	formatUnknownFeedsActionText,
 	JobManager,
 	checkSleepGuard,
 	prepareJobInvocation,
@@ -491,22 +493,8 @@ export function createPooPlugin(ctx: any, deps?: PooPluginDeps): PooPlugin {
 			case "list": {
 				const activeFeeds = rt.feedsBridge.listActiveAndRecent()
 				const available = rt.feedsBridge.availableSubscribableFeeds()
-				const sections: string[] = []
-				if (activeFeeds.length === 0) {
-					sections.push("Active/recent feeds:\n(none)")
-				} else {
-					sections.push(
-						`Active/recent feeds:\n${activeFeeds.map((f) => formatFeedSummaryLine(f, now())).join("\n")}`,
-					)
-				}
-				const availableLines = available.map((entry) => {
-					const scopePart =
-						entry.scopeFields && entry.scopeFields.length > 0 ? ` (scope: ${entry.scopeFields.join(", ")})` : ""
-					const descPart = entry.description ? ` — ${entry.description}` : ""
-					return `${entry.name}${scopePart}${descPart}`
-				})
-				sections.push(`Available feeds to subscribe:\n${availableLines.join("\n")}`)
-				return { content: sections.join("\n\n") }
+				const sections = formatFeedsListText({ activeFeeds, available, nowMs: now() })
+				return { content: sections }
 			}
 			case "inspect": {
 				const id = (params.id as string | undefined)?.trim()
@@ -545,15 +533,16 @@ export function createPooPlugin(ctx: any, deps?: PooPluginDeps): PooPlugin {
 					env: process.env,
 				})
 				if (!sub.ok) return { content: sub.message, isError: true }
-				const extras: string[] = []
-				if (params.once) extras.push("once: stops after first delivery")
-				if (params.until_job) extras.push(`until_job: auto-stops when ${params.until_job} ends`)
-				const suffix = extras.length > 0 ? ` (${extras.join("; ")})` : ""
-				return { content: `Subscribed ${sub.scopeKind} feed ${sub.id}${suffix}.` }
+				return {
+					content: formatSubscribedText(sub, {
+						once: params.once as boolean | undefined,
+						untilJob: params.until_job as string | undefined,
+					}),
+				}
 			}
 			default:
 				return {
-					content: `feeds: unknown action ${JSON.stringify(rawAction)}; expected one of list, inspect, subscribe, cancel.`,
+					content: formatUnknownFeedsActionText(rawAction),
 					isError: true,
 				}
 		}

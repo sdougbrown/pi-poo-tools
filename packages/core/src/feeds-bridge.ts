@@ -88,6 +88,45 @@ export interface AvailableConfiguredFeed {
 // formatDuration lives in output.ts — one implementation for coaching
 // prose, job listings, and feed status lines.
 
+/** The feeds tool's model-facing list text: one section for active/recent
+ * feeds, one for the subscribable catalog. Shared by both adapters so the
+ * two hosts present the same tool contract. */
+export function formatFeedsListText(options: { activeFeeds: FeedSummary[]; available: AvailableConfiguredFeed[]; nowMs: number }): string {
+	const sections: string[] = [];
+	if (options.activeFeeds.length === 0) {
+		sections.push("Active/recent feeds:\n(none)");
+	} else {
+		sections.push(
+			`Active/recent feeds:\n${options.activeFeeds.map((f) => formatFeedSummaryLine(f, options.nowMs)).join("\n")}`,
+		);
+	}
+	const availableLines = options.available.map((entry) => {
+		const scopePart =
+			entry.scopeFields && entry.scopeFields.length > 0 ? ` (scope: ${entry.scopeFields.join(", ")})` : "";
+		const descPart = entry.description ? ` — ${entry.description}` : "";
+		return `${entry.name}${scopePart}${descPart}`;
+	});
+	sections.push(`Available feeds to subscribe:\n${availableLines.join("\n")}`);
+	return sections.join("\n\n");
+}
+
+/** The subscribe confirmation, including the once/until_job extras suffix. */
+export function formatSubscribedText(
+	sub: { scopeKind: string; id: string },
+	options: { once?: boolean; untilJob?: string } = {},
+): string {
+	const extras: string[] = [];
+	if (options.once) extras.push("once: stops after first delivery");
+	if (options.untilJob) extras.push(`until_job: auto-stops when ${options.untilJob} ends`);
+	const suffix = extras.length > 0 ? ` (${extras.join("; ")})` : "";
+	return `Subscribed ${sub.scopeKind} feed ${sub.id}${suffix}.`;
+}
+
+/** The unknown-action refusal, shared by both adapters. */
+export function formatUnknownFeedsActionText(action: string): string {
+	return `feeds: unknown action ${JSON.stringify(action)}; expected one of list, inspect, subscribe, cancel.`;
+}
+
 export function formatFeedSummaryLine(feed: FeedSummary, nowMs: number): string {
 	const elapsed = feed.elapsedMs ?? (feed.startedAt !== undefined ? Math.max(0, nowMs - feed.startedAt) : undefined);
 	const parts = [feed.id, `feed(${feed.name})`, feed.scopeKind, feed.status];
