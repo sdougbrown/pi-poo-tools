@@ -1,40 +1,42 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FeedEntry, QuestionDecider } from "@dougbots/agent-feeds-core";
-import { isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
-import { runBash, type RunningBashHandle } from "./bash-runner.ts";
 import {
 	BASH_PROMPT_GUIDELINES,
+	buildScriptCommand,
+	checkSleepOrNoop,
+	classifyBashLaunch,
+	createNodeProcessPort,
+	EVENT_CUSTOM_TYPE,
+	EventBus,
+	FeedsBridge,
 	FEEDS_PROMPT_GUIDELINES,
 	formatAutoPromotedText,
 	formatDurationBudgetWarning,
 	formatDuplicateJobText,
+	formatFeedInspectText,
+	formatFeedSummaryLine,
 	formatSleepBlockedReason,
 	formatStartedJobText,
+	JobManager,
 	JOBS_PROMPT_GUIDELINES,
+	readPiPooToolsSettings,
+	resolveConfig,
+	runBash,
 	SCRIPTS_PROMPT_GUIDELINES,
-} from "./coaching.ts";
-import {
-	EVENT_CUSTOM_TYPE,
-	EventBus,
+	ScriptStore,
 	TIMER_FEED_BACKLOG,
 	type EventDeliveryDetails,
 	type EventDeliveryOptions,
-} from "./event-bus.ts";
-import { FeedsBridge, formatFeedInspectText, formatFeedSummaryLine } from "./feeds-bridge.ts";
-import { JobManager } from "./job-manager.ts";
-import { buildScriptCommand, ScriptStore } from "./scripts-store.ts";
-import { checkSleepOrNoop, classifyBashLaunch } from "./shell-guard.ts";
-import type { TimerHandleLike } from "./timer-feed.ts";
-import { readPiPooToolsSettings, resolveConfig } from "./settings.ts";
-import {
-	createNodeProcessPort,
 	type JobKind,
 	type PooToolsConfig,
 	type ProcessPort,
+	type RunningBashHandle,
 	type ScriptRecord,
-} from "./types.ts";
+	type TimerHandleLike,
+} from "@dougbots/poo-tools-core";
+import { isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { createEventMessageRenderer, isStaleContextError, setForegroundHint, updateStatusBar } from "./ui.ts";
 
 const SCRIPTS_ENTRY_TYPE = "pi-poo-scripts";

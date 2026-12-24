@@ -7,7 +7,7 @@ import { afterEach, describe, it } from "node:test";
 import type { FeedEntry } from "@dougbots/agent-feeds-core";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { createPooRuntime } from "../src/index.ts";
-import { loadConfig, type ProcessPort, type SpawnedProcess } from "../src/types.ts";
+import { loadConfig, type ProcessPort, type SpawnedProcess } from "@dougbots/poo-tools-core";
 import { formatStatusText } from "../src/ui.ts";
 
 interface SentMessage {

@@ -1,0 +1,50 @@
+{
+  "name": "@dougbots/poo-tools-core",
+  "version": "0.4.0",
+  "description": "Harness-agnostic engine for poo's tools: async jobs, services, feeds bridge, saved scripts, and bash execution hygiene",
+  "type": "module",
+  "keywords": [
+    "poo",
+    "agent-tools"
+  ],
+  "author": "Doug Brown",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sdougbrown/poo-tools.git",
+    "directory": "packages/core"
+  },
+  "homepage": "https://github.com/sdougbrown/poo-tools#readme",
+  "bugs": {
+    "url": "https://github.com/sdougbrown/poo-tools/issues"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@dougbots/agent-feeds-core": "^0.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsdown": "^0.12.0",
+    "typescript": "^5.8.0"
+  }
+}
