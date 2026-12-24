@@ -22,12 +22,18 @@ class MockEventStream {
 		this.wake?.()
 	}
 
-	async *stream(signal: AbortSignal): AsyncGenerator<unknown> {
+	async *stream(signal: AbortSignal, types?: readonly string[]): AsyncGenerator<unknown> {
 		const onAbort = () => this.wake?.()
 		signal.addEventListener("abort", onAbort, { once: true })
 		try {
 			while (!signal.aborted) {
-				while (this.queue.length > 0) yield this.queue.shift()!
+				while (this.queue.length > 0) {
+					const event = this.queue.shift()! as { type?: string }
+					// Model the host's type filter: a production-type-string
+					// mismatch must fail tests, not silently pass.
+					if (types && event.type !== undefined && !types.includes(event.type)) continue
+					yield event
+				}
 				await new Promise<void>((resolve) => {
 					this.wake = resolve
 				})
@@ -45,7 +51,7 @@ interface MockCtx {
 	stream: MockEventStream
 	prompts: SentPrompt[]
 	storage: Map<string, unknown>
-	sessionInfo: Record<string, unknown>
+	subscribedTypes: string[]
 }
 
 /** Invoke a registered tool the way the harness would: the execute.before
@@ -56,16 +62,24 @@ async function callTool(mock: MockCtx, name: string, input: Record<string, unkno
 	return mock.tools.get(name)!.execute(input, toolContext(sessionID))
 }
 
-function makeMockCtx(opts: { parentID?: string | null | Record<string, string | null> } = {}): MockCtx {
+function makeMockCtx(opts: {
+	parentID?: string | null | Record<string, string | null>
+	locations?: Record<string, string | ((dir: string) => string)>
+} = {}): MockCtx {
 	const dir = mkdtempSync(join(tmpdir(), "poo-tools-opencode-"))
 	const stream = new MockEventStream()
 	const prompts: SentPrompt[] = []
 	const storage = new Map<string, unknown>()
 	const tools = new Map()
 	const hooks = new Map()
-	const sessionInfo = { parentID: opts.parentID ?? null, location: { directory: dir } }
+	const subscribedTypes: string[] = []
 	const resolveParent = (sessionID: string) =>
 		typeof opts.parentID === "object" && opts.parentID !== null ? (opts.parentID[sessionID] ?? null) : (opts.parentID ?? null)
+	const resolveLocation = (sessionID: string) => {
+		const override = opts.locations?.[sessionID]
+		if (override === undefined) return dir
+		return typeof override === "function" ? override(dir) : override
+	}
 	const ctx: MockCtx = {
 		dir,
 		tools,
@@ -73,7 +87,7 @@ function makeMockCtx(opts: { parentID?: string | null | Record<string, string | 
 		stream,
 		prompts,
 		storage,
-		sessionInfo,
+		subscribedTypes,
 	}
 	const pluginCtx = {
 		location: { directory: dir, project: { directory: dir } },
@@ -94,13 +108,16 @@ function makeMockCtx(opts: { parentID?: string | null | Record<string, string | 
 			},
 		},
 		event: {
-			subscribe: ({ signal }: { signal: AbortSignal }) => stream.stream(signal),
+			subscribe: ({ types, signal }: { types: string[]; signal: AbortSignal }) => {
+				subscribedTypes.push(...types)
+				return stream.stream(signal, types)
+			},
 		},
 		session: {
 			get: async ({ sessionID }: { sessionID: string }) => ({
 				id: sessionID,
 				parentID: resolveParent(sessionID),
-				location: { directory: dir },
+				location: { directory: resolveLocation(sessionID) },
 			}),
 			prompt: async (input: { sessionID: string; text: string; delivery: string }) => {
 				prompts.push({ sessionID: input.sessionID, text: input.text, delivery: input.delivery })
@@ -338,6 +355,49 @@ describe("poo-tools-opencode plugin", () => {
 		await poo.stop()
 	})
 
+	it("delivers duration warnings with the mode matching the session's busy state", async () => {
+		const mock = makeMockCtx()
+		cleanups.push(() => rmSync(mock.dir, { recursive: true, force: true }))
+		const poo = createPooPlugin((mock as any).pluginCtx, { env: {}, feedEntries: [] })
+
+		// A 2s bounded job warns at ~90% of its budget (~1.8s). The session's
+		// execution.started event arrives while the tool call is live, so the
+		// session is busy when the warning fires → steer.
+		mock.stream.push({ type: "session.execution.started", data: { sessionID: "ses_w" } })
+		const started = await callTool(
+			mock,
+			"job",
+			{ command: "sleep 10", background: true, timeout: 2, description: "short-lived" },
+			"ses_w",
+		)
+		assert.equal(started.isError, undefined)
+		await until(() => mock.prompts.some((p) => p.text.startsWith("[duration warning:")), 15_000)
+		const warning = mock.prompts.find((p) => p.text.startsWith("[duration warning:"))!
+		assert.equal(warning.sessionID, "ses_w")
+		assert.equal(warning.delivery, "steer", "busy session must get its warning as steer")
+
+		// Clear the busy state, then verify the not-busy → queue half.
+		mock.stream.push({ type: "session.execution.succeeded", data: { sessionID: "ses_w" } })
+		await new Promise<void>((resolve) => setImmediate(resolve))
+
+		// Not busy → queue: a second short job without a live execution event.
+		const second = await callTool(
+			mock,
+			"job",
+			{ command: "sleep 11", background: true, timeout: 2, description: "short-lived-2" },
+			"ses_w",
+		)
+		assert.equal(second.isError, undefined)
+		const warningsBefore = mock.prompts.filter((p) => p.text.startsWith("[duration warning:")).length
+		await until(
+			() => mock.prompts.filter((p) => p.text.startsWith("[duration warning:")).length > warningsBefore,
+			15_000,
+		)
+		const queued = mock.prompts.filter((p) => p.text.startsWith("[duration warning:") && p.delivery === "queue")
+		assert.ok(queued.length > 0, "idle session must get its warning as queue")
+		await poo.stop()
+	})
+
 	it("rejects cross-field feeds params the way pi does (shared validator)", async () => {
 		const mock = makeMockCtx()
 		cleanups.push(() => rmSync(mock.dir, { recursive: true, force: true }))
@@ -401,8 +461,34 @@ describe("poo-tools-opencode plugin", () => {
 		await poo.stop()
 	})
 
+	it("subscribes with exactly the seven lifecycle event types the contract requires", async () => {
+		const mock = makeMockCtx()
+		cleanups.push(() => rmSync(mock.dir, { recursive: true, force: true }))
+		const poo = createPooPlugin((mock as any).pluginCtx, { env: {}, feedEntries: [] })
+		// The mock's stream filters by the subscription's types, so a
+		// production type-string mismatch would make every event-based test
+		// in this file hang; this assertion names the contract directly.
+		const expected = [
+			"session.inbox.enqueued",
+			"session.execution.started",
+			"session.execution.succeeded",
+			"session.execution.failed",
+			"session.execution.interrupted",
+			"session.deleted",
+			"session.archived",
+		]
+		for (const type of expected) {
+			assert.ok(mock.subscribedTypes.includes(type), `subscription missing "${type}"`)
+		}
+		assert.equal(mock.subscribedTypes.length, expected.length, "unexpected extra subscription types")
+		await poo.stop()
+	})
+
 	it("ignores child sessions and out-of-project sessions", async () => {
-		const mock = makeMockCtx({ parentID: { ses_child: "ses_parent" } })
+		const mock = makeMockCtx({
+			parentID: { ses_child: "ses_parent" },
+			locations: { ses_displaced: (dir) => `${dir}-other` },
+		})
 		cleanups.push(() => rmSync(mock.dir, { recursive: true, force: true }))
 		const poo = createPooPlugin((mock as any).pluginCtx, { env: {}, feedEntries: [] })
 
@@ -418,6 +504,26 @@ describe("poo-tools-opencode plugin", () => {
 		})
 		await until(() => poo.sessions.has("ses_ok"))
 		assert.equal(poo.sessions.has("ses_child"), false, "child session started a runtime")
+
+		// Out-of-project: an event whose own location is outside the project
+		// is rejected on the fast path, and a top-level session whose
+		// session-info location is outside is rejected via session.get.
+		mock.stream.push({
+			type: "session.inbox.enqueued",
+			location: { directory: `${mock.dir}-foreign` },
+			data: { sessionID: "ses_foreign", item: { type: "user", payload: { text: "wrong project" } } },
+		})
+		mock.stream.push({
+			type: "session.inbox.enqueued",
+			data: { sessionID: "ses_displaced", item: { type: "user", payload: { text: "moved elsewhere" } } },
+		})
+		mock.stream.push({
+			type: "session.inbox.enqueued",
+			data: { sessionID: "ses_ok2", item: { type: "user", payload: { text: "sentinel 2" } } },
+		})
+		await until(() => poo.sessions.has("ses_ok2"))
+		assert.equal(poo.sessions.has("ses_foreign"), false, "event-location rejection failed")
+		assert.equal(poo.sessions.has("ses_displaced"), false, "session-location rejection failed")
 		await poo.stop()
 	})
 

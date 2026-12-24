@@ -172,3 +172,74 @@ export class ScriptStore {
 		}
 	}
 }
+
+export interface ScriptsActionParams {
+	action?: unknown;
+	name?: unknown;
+	source?: unknown;
+	description?: unknown;
+}
+
+export interface ScriptsActionResult {
+	text: string;
+	isError?: boolean;
+	/** The full listing for `list` (empty array when none saved). */
+	records?: ScriptRecord[];
+	/** The affected record for `save`, `inspect`, and `remove`. */
+	record?: ScriptRecord;
+	changed?: boolean;
+}
+
+/**
+ * Shared `scripts` action dispatch for the pi and OpenCode adapters: the
+ * list/save/inspect/remove logic and user-facing texts live here so the two
+ * hosts cannot diverge. Hosts keep only persistence — `options.persist` runs
+ * after a mutation (and is awaited) — and result shaping.
+ */
+export async function runScriptsAction(
+	store: ScriptStore,
+	params: ScriptsActionParams,
+	options: { persist?: () => void | Promise<void> } = {},
+): Promise<ScriptsActionResult> {
+	const action = (params.action as string | undefined) ?? "list";
+	switch (action) {
+		case "list": {
+			const records = store.list();
+			if (records.length === 0) return { text: "No saved scripts in this session.", records: [] };
+			const lines = records.map(
+				(r) => `${r.name} · r${r.revision} · ${r.sha256.slice(0, 8)}${r.description ? ` · ${r.description}` : ""}`,
+			);
+			return { text: lines.join("\n"), records };
+		}
+		case "save": {
+			const res = store.save({
+				name: (params.name as string) ?? "",
+				source: (params.source as string) ?? "",
+				description: params.description as string | undefined,
+			});
+			if (!res.ok) return { text: res.message, isError: true };
+			await options.persist?.();
+			return {
+				text: `${res.changed ? "Saved" : "Unchanged"} script ${res.record.name} (r${res.record.revision}, sha256:${res.record.sha256.slice(0, 8)}).`,
+				record: res.record,
+				changed: res.changed,
+			};
+		}
+		case "inspect": {
+			if (!params.name) return { text: '`name` is required for scripts(action="inspect").', isError: true };
+			const rec = store.inspect(params.name as string);
+			if (!rec) return { text: `Unknown script "${params.name}".`, isError: true };
+			const header = `${rec.name} · r${rec.revision} · sha256:${rec.sha256}${rec.description ? ` · ${rec.description}` : ""}`;
+			return { text: `${header}\n\n${rec.source}`, record: rec };
+		}
+		case "remove": {
+			if (!params.name) return { text: '`name` is required for scripts(action="remove").', isError: true };
+			const res = store.remove(params.name as string);
+			if (!res.ok) return { text: res.message, isError: true };
+			await options.persist?.();
+			return { text: `Removed script ${res.record.name} (last revision r${res.record.revision}).`, record: res.record };
+		}
+		default:
+			return { text: `scripts: unknown action ${JSON.stringify(action)}`, isError: true };
+	}
+}

@@ -16,6 +16,7 @@ import {
 	formatFeedSummaryLine,
 	JobManager,
 	prepareJobInvocation,
+	runScriptsAction,
 	JOBS_PROMPT_GUIDELINES,
 	runBash,
 	SCRIPTS_PROMPT_GUIDELINES,
@@ -730,64 +731,20 @@ export function createPooRuntime(pi: ExtensionAPI, deps?: PooExtensionDeps): Poo
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			setLastCtx(ctx);
-			const action = params.action ?? "list";
-			switch (action) {
-				case "list": {
-					const records = scriptStore.list();
-					if (records.length === 0) {
-						return { content: [{ type: "text", text: "No saved scripts in this session." }], details: { scripts: [] } };
-					}
-					const lines = records.map(
-						(r) => `${r.name} · r${r.revision} · ${r.sha256.slice(0, 8)}${r.description ? ` · ${r.description}` : ""}`,
-					);
-					return { content: [{ type: "text", text: lines.join("\n") }], details: { scripts: records } };
-				}
-				case "save": {
-					const res = scriptStore.save({
-						name: params.name ?? "",
-						source: params.source ?? "",
-						description: params.description,
-					});
-					if (!res.ok) {
-						return { content: [{ type: "text", text: res.message }], isError: true, details: undefined };
-					}
-					pi.appendEntry(SCRIPTS_ENTRY_TYPE, scriptStore.exportState());
-					return {
-						content: [
-							{
-								type: "text",
-								text: `${res.changed ? "Saved" : "Unchanged"} script ${res.record.name} (r${res.record.revision}, sha256:${res.record.sha256.slice(0, 8)}).`,
-							},
-						],
-						details: { record: res.record, changed: res.changed },
-					};
-				}
-				case "inspect": {
-					if (!params.name) {
-						return { content: [{ type: "text", text: "`name` is required for scripts(action=\"inspect\")." }], isError: true, details: undefined };
-					}
-					const rec = scriptStore.inspect(params.name);
-					if (!rec) {
-						return { content: [{ type: "text", text: `Unknown script "${params.name}".` }], isError: true, details: undefined };
-					}
-					const header = `${rec.name} · r${rec.revision} · sha256:${rec.sha256}${rec.description ? ` · ${rec.description}` : ""}`;
-					return { content: [{ type: "text", text: `${header}\n\n${rec.source}` }], details: { record: rec } };
-				}
-				case "remove": {
-					if (!params.name) {
-						return { content: [{ type: "text", text: "`name` is required for scripts(action=\"remove\")." }], isError: true, details: undefined };
-					}
-					const res = scriptStore.remove(params.name);
-					if (!res.ok) {
-						return { content: [{ type: "text", text: res.message }], isError: true, details: undefined };
-					}
-					pi.appendEntry(SCRIPTS_ENTRY_TYPE, scriptStore.exportState());
-					return {
-						content: [{ type: "text", text: `Removed script ${res.record.name} (last revision r${res.record.revision}).` }],
-						details: { record: res.record },
-					};
-				}
+			const result = await runScriptsAction(scriptStore, params, {
+				persist: () => pi.appendEntry(SCRIPTS_ENTRY_TYPE, scriptStore.exportState()),
+			});
+			if (result.isError === true) {
+				return { content: [{ type: "text", text: result.text }], isError: true, details: undefined };
 			}
+			let details: unknown;
+			if (result.records !== undefined) details = { scripts: result.records };
+			else if (result.changed !== undefined) details = { record: result.record, changed: result.changed };
+			else if (result.record !== undefined) details = { record: result.record };
+			return {
+				content: [{ type: "text", text: result.text }],
+				details,
+			};
 		},
 	});
 

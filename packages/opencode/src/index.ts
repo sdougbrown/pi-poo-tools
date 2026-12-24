@@ -35,6 +35,7 @@ import {
 	prepareJobInvocation,
 	resolveConfig,
 	runBash,
+	runScriptsAction,
 	ScriptStore,
 	TIMER_FEED_BACKLOG,
 	validateFeedsParams,
@@ -465,45 +466,8 @@ export function createPooPlugin(ctx: any, deps?: PooPluginDeps): PooPlugin {
 
 	async function executeScripts(params: Record<string, unknown>, context: any) {
 		const rt = await getRuntime(context.sessionID)
-		const action = (params.action as string | undefined) ?? "list"
-		switch (action) {
-			case "list": {
-				const records = rt.scriptStore.list()
-				if (records.length === 0) return { content: "No saved scripts in this session." }
-				const lines = records.map(
-					(r) => `${r.name} · r${r.revision} · ${r.sha256.slice(0, 8)}${r.description ? ` · ${r.description}` : ""}`,
-				)
-				return { content: lines.join("\n") }
-			}
-			case "save": {
-				const res = rt.scriptStore.save({
-					name: (params.name as string) ?? "",
-					source: (params.source as string) ?? "",
-					description: params.description as string | undefined,
-				})
-				if (!res.ok) return { content: res.message, isError: true }
-				await persistScripts(rt)
-				return {
-					content: `${res.changed ? "Saved" : "Unchanged"} script ${res.record.name} (r${res.record.revision}, sha256:${res.record.sha256.slice(0, 8)}).`,
-				}
-			}
-			case "inspect": {
-				if (!params.name) return { content: '`name` is required for scripts(action="inspect").', isError: true }
-				const rec = rt.scriptStore.inspect(params.name as string)
-				if (!rec) return { content: `Unknown script "${params.name}".`, isError: true }
-				const header = `${rec.name} · r${rec.revision} · sha256:${rec.sha256}${rec.description ? ` · ${rec.description}` : ""}`
-				return { content: `${header}\n\n${rec.source}` }
-			}
-			case "remove": {
-				if (!params.name) return { content: '`name` is required for scripts(action="remove").', isError: true }
-				const res = rt.scriptStore.remove(params.name as string)
-				if (!res.ok) return { content: res.message, isError: true }
-				await persistScripts(rt)
-				return { content: `Removed script ${res.record.name} (last revision r${res.record.revision}).` }
-			}
-			default:
-				return { content: `scripts: unknown action ${JSON.stringify(action)}`, isError: true }
-		}
+		const result = await runScriptsAction(rt.scriptStore, params, { persist: () => persistScripts(rt) })
+		return result.isError === true ? { content: result.text, isError: true } : { content: result.text }
 	}
 
 	async function executeFeeds(params: Record<string, unknown>, context: any) {
@@ -548,15 +512,9 @@ export function createPooPlugin(ctx: any, deps?: PooPluginDeps): PooPlugin {
 				return { content: res.message, ...(res.ok ? {} : { isError: true }) }
 			}
 			case "subscribe": {
-				const hasFeed = typeof params.feed === "string" && params.feed.trim().length > 0
-				const hasCommand = typeof params.command === "string" && params.command.trim().length > 0
+				// The exactly-one-source rule is validateFeedsParams's contract;
+				// only the hasSaved branch is needed to build the subscription.
 				const hasSaved = typeof params.saved === "string" && params.saved.trim().length > 0
-				const sources = [hasFeed ? "feed" : null, hasCommand ? "command" : null, hasSaved ? "saved" : null].filter(
-					(s) => s !== null,
-				)
-				if (sources.length !== 1) {
-					return { content: "Provide exactly one of `feed`, `command`, or `saved`.", isError: true }
-				}
 				let command: string | undefined = params.command as string | undefined
 				let label: string | undefined
 				if (hasSaved) {
@@ -763,7 +721,11 @@ export function createPooPlugin(ctx: any, deps?: PooPluginDeps): PooPlugin {
 	async function stop(): Promise<void> {
 		disposed = true
 		controller.abort()
-		await registration
+		// A failed tool registration must not skip session teardown: every
+		// runtime, its feeds, and its running jobs would survive unload.
+		await registration.catch((error: unknown) => {
+			log("error", "tool registration failed during stop", { error: String(error) })
+		})
 		for (const sessionID of [...sessions.keys()]) {
 			await teardown(sessionID)
 		}
